@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RaftLab — Raft consensus, live</title>
+<meta name="description" content="Interactive Raft distributed consensus simulation: elections, log replication, partitions, crashes, invariant checking.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>🛶 RaftLab</h1>
+  <p>Raft distributed consensus, running live in your browser — elections, log
+     replication, partitions and crashes, with the paper's safety invariants
+     checked continuously. <span class="sim">Simulation</span> of the same logic
+     as the Python implementation in this repo.</p>
+  <p class="links"><a href="https://github.com/amlakbekaluachule/raftlab">GitHub repo</a> ·
+     <a href="https://raft.github.io/raft.pdf">Raft paper</a></p>
+</header>
+
+<section class="controls">
+  <button id="play">⏸ pause</button>
+  <label>speed <select id="speed"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+  <label>cluster <select id="size"><option>3</option><option selected>5</option><option>7</option></select></label>
+  <button id="partition">⚡ partition 2 | rest</button>
+  <button id="crash-leader">💥 crash leader</button>
+  <button id="reset">↺ reset</button>
+  <span class="writebox">
+    <input id="key" placeholder="key" size="8">
+    <input id="value" placeholder="value" size="8">
+    <button id="write">✍ client write</button>
+    <label><input type="checkbox" id="autowrite"> auto-write</label>
+  </span>
+</section>
+
+<main>
+  <div class="panel ring-panel">
+    <svg id="ring" viewBox="0 0 520 460" role="img" aria-label="Raft cluster ring"></svg>
+    <div class="legend">
+      <span><i class="dot" style="background:#34d399"></i>AppendEntries</span>
+      <span><i class="dot" style="background:#fbbf24"></i>RequestVote</span>
+      <span><i class="dot" style="background:#64748b"></i>replies</span>
+    </div>
+    <div id="invariants"></div>
+    <div id="metrics"></div>
+  </div>
+  <div class="side">
+    <div id="nodes"></div>
+    <div class="panel">
+      <h2>event log</h2>
+      <ul id="events"></ul>
+    </div>
+  </div>
+</main>
+
+<section class="explainer">
+  <h2>Try this</h2>
+  <ol>
+    <li><b>Partition</b> the cluster — the old leader is trapped in the minority.
+        Client writes there append to its log but <em>never commit</em>; the
+        majority elects a new leader and keeps committing. Heal, and the
+        minority's uncommitted suffix is overwritten.</li>
+    <li><b>Crash the leader</b> — a successor is elected within one election
+        timeout; no committed write is lost (leader completeness).</li>
+    <li><b>Click nodes</b> to crash/restart them. Persistent state (term, vote,
+        log) survives; the key-value store is rebuilt by replaying the
+        committed log.</li>
+  </ol>
+  <p>Log cells are colored by term; outlined cells are committed. The four
+     invariant lights implement Figure 3 of the Raft paper and are evaluated
+     on every frame.</p>
+</section>
+
+<footer>Built by Amlakbekalu Achule · Python core + deterministic chaos simulator + this demo</footer>
+<script src="app.js"></script>
+</body>
+</html>

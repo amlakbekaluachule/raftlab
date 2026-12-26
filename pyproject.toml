@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raftlab"
+version = "1.0.0"
+description = "Raft distributed consensus implementation with a deterministic fault-injection simulator and invariant checker"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Amlakbekalu Achule" }]
+keywords = ["raft", "consensus", "distributed-systems", "simulation", "fault-injection"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+raftlab = "raftlab.cli:main"
+
+[tool.setuptools]
+packages = ["raftlab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
