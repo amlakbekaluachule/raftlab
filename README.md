@@ -4,7 +4,7 @@
 
 [![Live Demo](https://img.shields.io/badge/▶_Live_Demo-raftlab-34d399?style=for-the-badge)](https://amlakbekaluachule.github.io/raftlab/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-36_passing-brightgreen?style=for-the-badge)](#testing)
+[![Tests](https://img.shields.io/badge/tests-74_passing-brightgreen?style=for-the-badge)](#testing)
 [![Dependencies](https://img.shields.io/badge/runtime_deps-none-blue?style=for-the-badge)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](#license)
 
@@ -100,7 +100,7 @@ raftlab/
 ├── invariants.py  # Figure-3 safety properties over nodes + run history
 └── cli.py         # scenario runner
 docs/              # live demo (JS port of the same rules)
-tests/             # 36 pytest tests
+tests/             # 74 pytest tests
 ```
 
 Key design decisions:
@@ -125,25 +125,26 @@ Actual runs on this code (Python 3.12):
 
 - **Chaos, 50 seeds** (5 nodes, 1,500 ticks of crashes/partitions/loss each):
   all 50 converged after heal with all four invariants holding; final commit
-  index 17–42, ~3.9 successful elections per run, 6.2s total wall time.
+  index 17–42, ~3.9 successful elections per run, ~8.6s total wall time.
+  These 50 seeds run in the default test suite (see Testing).
 - **Packet loss**: 10/10 writes committed under 35% drop + 10% duplication
   (161 messages dropped, 36 duplicated along the way).
 - **Partition**: minority leader's write stayed uncommitted for the whole
   partition and was overwritten after heal; zero committed data lost.
-- **Test suite**: 36 tests, ~1.5s.
+- **Test suite**: 74 tests, ~10s.
 
 ## Testing
 
 ```bash
 pip install pytest        # or: pip install -r requirements-dev.txt
-pytest -q                 # 36 passed
+pytest -q                 # 74 passed
 ```
 
 Coverage includes elections at cluster sizes 1/3/5/7, deterministic replay,
 election restriction unit tests, conflicting-suffix overwrite, minority
 cannot commit, no-quorum no-progress, restart persistence, majority-crash
-recovery, packet loss, chaos across 12 seeds × cluster sizes, and every CLI
-scenario end-to-end.
+recovery, packet loss, chaos across 50 seeds (plus 3- and 7-node chaos
+runs), and every CLI scenario end-to-end.
 
 ## Limits
 
