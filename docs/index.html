@@ -4,74 +4,258 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RaftLab — Raft consensus, live</title>
-<meta name="description" content="Interactive Raft distributed consensus simulation: elections, log replication, partitions, crashes, invariant checking.">
+<meta name="description" content="Interactive Raft distributed consensus: elections, log replication, partitions, crashes, and continuous invariant checking.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>🛶 RaftLab</h1>
-  <p>Raft distributed consensus, running live in your browser — elections, log
-     replication, partitions and crashes, with the paper's safety invariants
-     checked continuously. <span class="sim">Simulation</span> of the same logic
-     as the Python implementation in this repo.</p>
-  <p class="links"><a href="https://github.com/amlakbekaluachule/raftlab">GitHub repo</a> ·
-     <a href="https://raft.github.io/raft.pdf">Raft paper</a></p>
+<a class="skip" href="#console">Skip to cluster console</a>
+<nav class="nav" aria-label="Primary">
+  <div class="nav-in">
+    <a class="brand" href="#top">RaftLab</a>
+    <div class="nav-links">
+      <a href="#overview">Overview</a><a href="#console">Console</a><a href="#invariants-sec">Safety</a><a href="#scenarios">Scenarios</a><a href="#" id="nav-help">Help</a>
+    </div>
+    <a class="nav-cta" href="https://github.com/amlakbekaluachule/raftlab">GitHub</a>
+    <button id="nav-signin" class="btn small">Sign in</button>
+    <div id="nav-account" class="nav-account" hidden>
+      <button id="avatar-btn" class="avatar" aria-haspopup="menu" aria-expanded="false" aria-label="Account menu">?</button>
+      <div id="avatar-menu" class="menu" role="menu" hidden>
+        <p class="menu-head"><strong id="menu-name"></strong><span id="menu-email"></span></p>
+        <button role="menuitem" data-menu="profile">Profile</button>
+        <button role="menuitem" data-menu="runs">Saved runs</button>
+        <button role="menuitem" data-menu="settings">Settings</button>
+        <button role="menuitem" data-menu="signout">Sign out</button>
+      </div>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <p class="eyebrow">Distributed consensus</p>
+  <h1>One log.<br>Every node agrees.</h1>
+  <p class="lede">Raft, implemented from scratch and running live in your browser. Elect a leader, replicate writes, partition the cluster, crash nodes — and watch the safety invariants hold.</p>
+  <div class="hero-actions">
+    <a class="btn primary" href="#console">Open the console</a>
+    <a class="btn ghost" href="https://raft.github.io/raft.pdf">Read the Raft paper</a>
+  </div>
+  <dl class="hero-stats">
+    <div><dt>36</dt><dd>Python tests passing</dd></div>
+    <div><dt>50</dt><dd>chaos seeds converged</dd></div>
+    <div><dt>4</dt><dd>safety invariants, checked every frame</dd></div>
+    <div><dt>0</dt><dd>runtime dependencies</dd></div>
+  </dl>
 </header>
 
-<section class="controls">
-  <button id="play">⏸ pause</button>
-  <label>speed <select id="speed"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
-  <label>cluster <select id="size"><option>3</option><option selected>5</option><option>7</option></select></label>
-  <button id="partition">⚡ partition 2 | rest</button>
-  <button id="crash-leader">💥 crash leader</button>
-  <button id="reset">↺ reset</button>
-  <span class="writebox">
-    <input id="key" placeholder="key" size="8">
-    <input id="value" placeholder="value" size="8">
-    <button id="write">✍ client write</button>
-    <label><input type="checkbox" id="autowrite"> auto-write</label>
-  </span>
-</section>
-
-<main>
-  <div class="panel ring-panel">
-    <svg id="ring" viewBox="0 0 520 460" role="img" aria-label="Raft cluster ring"></svg>
-    <div class="legend">
-      <span><i class="dot" style="background:#34d399"></i>AppendEntries</span>
-      <span><i class="dot" style="background:#fbbf24"></i>RequestVote</span>
-      <span><i class="dot" style="background:#64748b"></i>replies</span>
-    </div>
-    <div id="invariants"></div>
-    <div id="metrics"></div>
-  </div>
-  <div class="side">
-    <div id="nodes"></div>
-    <div class="panel">
-      <h2>event log</h2>
-      <ul id="events"></ul>
+<section class="section" id="overview">
+  <div class="wrap">
+    <h2>Consensus you can break.</h2>
+    <p class="section-lede">This is a simulation of the same rules as the Python core in this repository: election restriction, log matching, majority commit, and the current-term commit rule. No real network, no persistence — every message you see is an AppendEntries or RequestVote RPC in flight.</p>
+    <div class="features">
+      <article><h3>Leader election</h3><p>Randomized timeouts and one vote per term. A candidate whose log is behind cannot win — the election restriction keeps committed entries safe.</p></article>
+      <article><h3>Log replication</h3><p>The leader appends, followers acknowledge, and an entry commits only once a majority holds it. Conflicting suffixes are overwritten on heal.</p></article>
+      <article><h3>Fault injection</h3><p>Partition the cluster with the leader trapped in the minority, crash any node, restart it, and verify nothing committed is ever lost.</p></article>
     </div>
   </div>
-</main>
-
-<section class="explainer">
-  <h2>Try this</h2>
-  <ol>
-    <li><b>Partition</b> the cluster — the old leader is trapped in the minority.
-        Client writes there append to its log but <em>never commit</em>; the
-        majority elects a new leader and keeps committing. Heal, and the
-        minority's uncommitted suffix is overwritten.</li>
-    <li><b>Crash the leader</b> — a successor is elected within one election
-        timeout; no committed write is lost (leader completeness).</li>
-    <li><b>Click nodes</b> to crash/restart them. Persistent state (term, vote,
-        log) survives; the key-value store is rebuilt by replaying the
-        committed log.</li>
-  </ol>
-  <p>Log cells are colored by term; outlined cells are committed. The four
-     invariant lights implement Figure 3 of the Raft paper and are evaluated
-     on every frame.</p>
 </section>
 
-<footer>Built by Amlakbekalu Achule · Python core + deterministic chaos simulator + this demo</footer>
+<section class="section alt" id="console">
+  <div class="wrap">
+    <div class="console-head">
+      <div><h2>Cluster console</h2><p id="status-line" role="status" aria-live="polite">Starting cluster…</p></div>
+      <div class="toolbar" role="group" aria-label="Simulation controls">
+        <button id="play" class="btn small primary" aria-pressed="true">Pause</button>
+        <button id="step" class="btn small">Step</button>
+        <label class="field">Speed
+          <select id="speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+        </label>
+        <label class="field">Nodes
+          <select id="size"><option value="3">3</option><option value="5" selected>5</option><option value="7">7</option></select>
+        </label>
+        <button id="reset" class="btn small">Reset</button>
+      </div>
+    </div>
+
+    <dl class="metrics" id="metrics" aria-label="Cluster metrics"></dl>
+
+    <div class="console-grid">
+      <div class="card ring-card">
+        <div class="card-head"><h3>Topology</h3><span class="hint">Select a node to crash or restart it</span></div>
+        <svg id="ring" viewBox="0 0 520 460" role="img" aria-label="Raft cluster topology"></svg>
+        <ul class="legend">
+          <li><i class="sw leader"></i>Leader</li><li><i class="sw follower"></i>Follower</li>
+          <li><i class="sw candidate"></i>Candidate</li><li><i class="sw down"></i>Down</li>
+          <li><i class="dot ae"></i>AppendEntries</li><li><i class="dot rv"></i>RequestVote</li><li><i class="dot reply"></i>Reply</li>
+        </ul>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><h3>Client</h3><span class="hint" id="client-hint">Writes go to the leader</span></div>
+          <div class="client-row">
+            <label class="field grow">Key<input id="key" value="config" autocomplete="off"></label>
+            <label class="field grow">Value<input id="value" value="v1" autocomplete="off"></label>
+          </div>
+          <div class="btn-row">
+            <button id="write" class="btn small primary">Write</button>
+            <button id="read" class="btn small">Read</button>
+            <button id="delete" class="btn small">Delete</button>
+            <label class="toggle"><input type="checkbox" id="autowrite"> Auto-write</label>
+          </div>
+          <p class="result" id="client-result" role="status" aria-live="polite">No client operation yet.</p>
+          <h4 class="subhead">Committed key–value state</h4>
+          <table class="kv-table"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody id="kv-body"></tbody></table>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Fault injection</h3></div>
+          <div class="btn-row wrap-row">
+            <button id="partition" class="btn small danger">Partition cluster</button>
+            <button id="crash-leader" class="btn small danger">Crash leader</button>
+            <button id="restart-all" class="btn small">Restart all nodes</button>
+          </div>
+          <p class="note" id="fault-note">Partition traps the current leader in the minority. Its writes append locally but can never commit.</p>
+        </div>
+
+        <div class="card" id="invariants-sec">
+          <div class="card-head"><h3>Safety invariants</h3><span class="hint">Figure 3, Raft paper</span></div>
+          <ul class="invariants" id="invariants"></ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="card nodes-card">
+      <div class="card-head"><h3>Nodes and replicated logs</h3><span class="hint">Cells are log entries, shaded by term. Outlined cells are committed.</span></div>
+      <div class="table-scroll">
+      <table class="node-table">
+        <thead><tr><th>Node</th><th>Role</th><th>Term</th><th>Commit</th><th>Log</th><th>State</th><th></th></tr></thead>
+        <tbody id="nodes"></tbody>
+      </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Event log</h3>
+        <div class="btn-row"><label class="field">Run name<input id="run-name" placeholder="e.g. Partition drill" autocomplete="off"></label><button id="save-run" class="btn small primary">Save run</button><button id="copy-state" class="btn small">Copy state JSON</button><button id="clear-events" class="btn small">Clear</button></div>
+      </div>
+      <ol class="events" id="events" aria-label="Simulation events"></ol>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="scenarios">
+  <div class="wrap">
+    <h2>Run a scenario.</h2>
+    <p class="section-lede">Each scenario drives the live cluster above. Watch the console, then heal or reset when you are done.</p>
+    <div class="features">
+      <article><h3>Minority partition</h3><p>The old leader is isolated with a minority. Writes there never commit; the majority elects a new leader and keeps going. Heal, and the stale suffix is overwritten.</p><button class="btn small scenario" data-scenario="partition">Run scenario</button></article>
+      <article><h3>Leader crash</h3><p>Kill the leader mid-term. A successor is elected within one election timeout, and leader completeness guarantees no committed write is lost.</p><button class="btn small scenario" data-scenario="crash">Run scenario</button></article>
+      <article><h3>Write burst</h3><p>Twenty client writes in quick succession. Follow replication, majority acknowledgement, and commit advancement across every log.</p><button class="btn small scenario" data-scenario="burst">Run scenario</button></article>
+    </div>
+  </div>
+</section>
+
+
+<section class="section profile-view" id="profile-view" hidden aria-label="Your profile">
+  <div class="wrap">
+    <button id="profile-back" class="btn small">&larr; Back to site</button>
+    <div class="profile-head">
+      <div id="profile-avatar" class="avatar large">?</div>
+      <div><h2 id="profile-title">Profile</h2><p class="section-lede" id="profile-subtitle"></p></div>
+    </div>
+    <div class="profile-grid">
+      <div class="card">
+        <div class="card-head"><h3>Personal details</h3></div>
+        <form id="profile-form" novalidate>
+          <label class="field">Name<input id="pf-name" autocomplete="name"></label>
+          <label class="field">Email<input id="pf-email" type="email" autocomplete="email"></label>
+          <p class="field-label">Avatar colour</p>
+          <div id="avatar-colors" class="swatches" role="radiogroup" aria-label="Avatar colour"></div>
+          <p class="form-error" id="pf-error" role="alert"></p>
+          <button class="btn small primary" type="submit">Save changes</button>
+        </form>
+      </div>
+      <div class="card" id="runs-card">
+        <div class="card-head"><h3>Saved runs</h3><span class="hint" id="runs-count"></span></div>
+        <ul id="runs-list" class="runs-list"></ul>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Preferences</h3></div>
+        <label class="field">Default speed<select id="pref-speed"><option value="1">1x</option><option value="2">2x</option><option value="4">4x</option><option value="8">8x</option></select></label>
+        <label class="field">Default cluster size<select id="pref-size"><option value="3">3 nodes</option><option value="5">5 nodes</option><option value="7">7 nodes</option></select></label>
+        <label class="toggle pref-toggle"><input type="checkbox" id="pref-autowrite"> Auto-write on load</label>
+        <label class="toggle pref-toggle"><input type="checkbox" id="pref-paused"> Start paused</label>
+        <div class="btn-row"><button id="pref-save" class="btn small primary">Save preferences</button></div>
+      </div>
+      <div class="card" id="settings-card">
+        <div class="card-head"><h3>Account settings</h3></div>
+        <form id="password-form" novalidate>
+          <label class="field">Current password<input id="pw-current" type="password" autocomplete="current-password"></label>
+          <label class="field">New password<input id="pw-new" type="password" autocomplete="new-password"></label>
+          <p class="form-error" id="pw-error" role="alert"></p>
+          <button class="btn small" type="submit">Change password</button>
+        </form>
+        <hr class="rule">
+        <div class="btn-row wrap-row">
+          <button id="sign-out" class="btn small">Sign out</button>
+          <button id="delete-account" class="btn small danger">Delete account</button>
+        </div>
+        <p class="note">Demo account stored only in this browser (localStorage). Never use a real password here.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="auth-overlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <button id="auth-close" class="dialog-close" aria-label="Close">&times;</button>
+    <h2 id="auth-title">Sign in</h2>
+    <p class="dialog-sub" id="auth-sub">Welcome back to RaftLab.</p>
+    <div class="tabs" role="tablist">
+      <button id="tab-signin" role="tab" aria-selected="true">Sign in</button>
+      <button id="tab-signup" role="tab" aria-selected="false">Create account</button>
+    </div>
+    <form id="auth-form" novalidate>
+      <label class="field" id="auth-name-field" hidden>Name<input id="auth-name" autocomplete="name" placeholder="Your name"></label>
+      <label class="field">Email<input id="auth-email" type="email" autocomplete="email" placeholder="you@example.com"></label>
+      <label class="field" id="auth-password-field">Password
+        <span class="password-row"><input id="auth-password" type="password" autocomplete="current-password" placeholder="At least 8 characters">
+        <button type="button" id="toggle-password" class="btn small" aria-pressed="false">Show</button></span>
+      </label>
+      <div class="auth-row" id="auth-options">
+        <label class="toggle"><input type="checkbox" id="auth-remember" checked> Remember me</label>
+        <button type="button" id="forgot-link" class="link-btn">Forgot password?</button>
+      </div>
+      <div id="reset-fields" hidden>
+        <p class="note" id="reset-note"></p>
+        <label class="field">Reset code<input id="reset-code" inputmode="numeric" placeholder="6-digit code"></label>
+        <label class="field">New password<input id="reset-password" type="password" autocomplete="new-password"></label>
+      </div>
+      <p class="form-error" id="auth-error" role="alert"></p>
+      <button id="auth-submit" class="btn primary wide" type="submit">Sign in</button>
+    </form>
+    <p class="note">Demo accounts live in this browser only. Do not use a real password.</p>
+  </div>
+</div>
+
+<div id="help-overlay" class="overlay" hidden>
+  <div class="dialog wide-dialog" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <button id="help-close" class="dialog-close" aria-label="Close help">&times;</button>
+    <h2 id="help-title">Help and documentation</h2>
+    <details open><summary>What am I looking at?</summary><p>A live Raft cluster simulation. Nodes elect a leader, the leader replicates a log, and entries commit once a majority holds them. The console mirrors the Python implementation in the repository.</p></details>
+    <details><summary>How do I run a partition?</summary><p>Use Fault injection, then Partition cluster. The leader is trapped in the minority; its writes cannot commit. Heal the partition to watch reconciliation.</p></details>
+    <details><summary>Accounts and saved runs</summary><p>Create a demo account to save cluster runs with their metrics and restore them later from your profile. Data is stored in this browser only.</p></details>
+    <details><summary>Keyboard and accessibility</summary><p>Nodes in the topology are focusable; press Enter or Space to crash or restart. Reduced-motion preferences pause animation and message dots.</p></details>
+    <p><a href="https://github.com/amlakbekaluachule/raftlab">Repository and Python core</a> · <a href="https://raft.github.io/raft.pdf">Raft paper (PDF)</a></p>
+  </div>
+</div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<footer>
+  <div class="wrap foot">
+    <p><strong>RaftLab</strong> — Python core, deterministic chaos simulator, and this console. Built by Amlakbekalu Achule.</p>
+    <p><a href="#overview">Overview</a> · <a href="#console">Console</a> · <a href="#scenarios">Scenarios</a> · <a href="#" id="foot-help">Help</a> · <a href="https://github.com/amlakbekaluachule/raftlab">Repository</a> · <a href="https://raft.github.io/raft.pdf">Raft paper</a></p><p>Simulation only; not a production consensus service. Demo accounts are stored locally in your browser.</p>
+  </div>
+</footer>
 <script src="app.js"></script>
 </body>
 </html>
