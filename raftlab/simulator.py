@@ -278,10 +278,24 @@ def chaos_run(
     for node in sim.nodes:
         if not node.alive:
             sim.restart(node.id)
-    sim.wait_for_leader()
-    final = sim.client_write({"op": "set", "key": "final", "value": seed})
-    if final is not None:
-        sim.wait_committed(final[1], max_ticks=1000)
+    # A stale leader from a minority partition may still believe it leads
+    # at an old term while other nodes have moved on to higher terms; a
+    # write it accepts would be overwritten once the higher-term leader is
+    # elected.  Wait for a leader whose term is current, and retry the
+    # final write — as a real client would — if leadership changes under it.
+    for _ in range(10):
+        sim.run_until(
+            lambda s: (leader := s.leader()) is not None
+            and leader.current_term >= max(n.current_term for n in s.nodes),
+            max_ticks=1000,
+        )
+        if sim.client_write({"op": "set", "key": "final", "value": seed}) is None:
+            continue
+        if sim.run_until(
+            lambda s: any(n.kv.get("final") == seed for n in s.nodes),
+            max_ticks=1000,
+        ):
+            break
     sim.run(200)
     sim.check_invariants()
     return sim
