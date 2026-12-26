@@ -256,7 +256,7 @@ def test_packet_loss_duplication_reorder_still_commits():
 
 
 # --------------------------------------------------------------------- chaos
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(50))
 def test_chaos_invariants_and_convergence(seed):
     sim = chaos_run(seed=seed)
     verdict = sim.check_invariants()
