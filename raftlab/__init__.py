@@ -1,5 +1,12 @@
 """RaftLab — Raft consensus + deterministic fault-injection simulator."""
 
+from .checker import (
+    CheckResult,
+    HistoryRecorder,
+    Op,
+    check_linearizable,
+    format_report,
+)
 from .config import (
     Config,
     Configuration,
@@ -30,6 +37,7 @@ from .snapshot import Snapshot, SnapshotReceiver
 
 __version__ = "2.0.0"
 __all__ = [
+    "CheckResult",
     "Config",
     "Configuration",
     "History",
@@ -52,6 +60,10 @@ __all__ = [
     "chaos_run",
     "append_command",
     "check_all",
+    "check_linearizable",
+    "format_report",
+    "HistoryRecorder",
+    "Op",
     "config_command",
     "delete_command",
     "generate_report",
