@@ -105,7 +105,10 @@ def test_lagging_follower_catches_up_via_fast_backtracking():
 
 
 def test_conflicting_suffix_is_overwritten():
-    sim = make_sim()
+    # CheckQuorum off: this test isolates the *commit* rule — a minority
+    # leader that keeps its title still must not commit.  (With
+    # CheckQuorum on it would step down first; that is tested separately.)
+    sim = make_sim(check_quorum_enabled=False)
     leader = sim.leader()
     write_and_commit(sim, "base", 1)
     # Isolate the leader with one follower; give it uncommitted entries.
@@ -133,7 +136,8 @@ def test_conflicting_suffix_is_overwritten():
 
 # ----------------------------------------------------------------- partition
 def test_partition_minority_cannot_commit():
-    sim = make_sim()
+    # CheckQuorum off, as above: the subject is the commit rule itself.
+    sim = make_sim(check_quorum_enabled=False)
     leader = sim.leader()
     write_and_commit(sim, "before", True)
     minority = [leader.id, next(n.id for n in sim.nodes if n.id != leader.id)]
@@ -256,7 +260,7 @@ def test_packet_loss_duplication_reorder_still_commits():
 
 
 # --------------------------------------------------------------------- chaos
-@pytest.mark.parametrize("seed", range(50))
+@pytest.mark.parametrize("seed", range(150))
 def test_chaos_invariants_and_convergence(seed):
     sim = chaos_run(seed=seed)
     verdict = sim.check_invariants()

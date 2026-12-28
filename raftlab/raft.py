@@ -1,40 +1,73 @@
-"""Core Raft consensus logic (Ongaro & Ousterhout, 2014).
+"""Core Raft consensus logic (Ongaro & Ousterhout, 2014), extended with
+the dissertation's production features:
+
+* **Joint consensus** membership changes (dissertation ch. 4) — see
+  :mod:`raftlab.config`.
+* **Log compaction / snapshotting** (§7) with chunked InstallSnapshot.
+* **PreVote** (§9.6) — a disrupted server cannot inflate its term and
+  force a healthy leader to step down, because it must first win a
+  "pre-election" that does not change any term.
+* **CheckQuorum** (§6.4 in some editions / dissertation §4.2.3) — a leader
+  that can no longer reach a quorum steps down instead of serving stale
+  authority indefinitely.
+* **Linearizable reads** — ReadIndex (dissertation §6.4) and lease-based
+  reads (§6.4 / §8): a read is only served once the leader has confirmed,
+  via a heartbeat round or a valid lease, that it is still the leader for
+  the term in which the read index was taken.
 
 This module is deliberately transport-free: a :class:`RaftNode` consumes
 messages and clock ticks and *returns* messages to send.  The deterministic
 simulator in :mod:`raftlab.simulator` owns time, the network, crashes and
 partitions, which makes every run perfectly reproducible from a seed.
 
-Log indexes are 0-based; ``-1`` is the sentinel "before the log" index, so
-``commit_index == -1`` means "nothing committed yet".
+Log indexes are 0-based and *absolute*: ``-1`` is the sentinel "before the
+log" index.  After compaction, entries up to ``last_included_index`` live
+only in the node's snapshot; ``self.log`` holds the suffix after it, so
+the entry at absolute index ``i`` is ``self.log[i - last_included_index
+- 1]``.  All index arithmetic in this module goes through the helpers
+(:meth:`RaftNode._term_at`, :meth:`RaftNode.entry_at`) so the compaction
+offset is applied exactly once per access.
 
 Persistent state (survives crash/restart): ``current_term``, ``voted_for``,
-``log``.  Volatile state (reset on restart): role, ``commit_index``,
-``last_applied``, the key-value state machine (rebuilt by replaying the
-committed log), and leader bookkeeping.
+``log``, and the latest snapshot.  Volatile state (reset on restart):
+role, ``commit_index``/``last_applied`` (rebuilt from snapshot + log),
+the key-value state machine, and leader bookkeeping.
 """
 
 from __future__ import annotations
 
 import copy
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
-Command = dict[str, Any]
+from .config import (
+    Configuration,
+    JointConfig,
+    Config,
+    config_command,
+    is_quorum,
+    joint_config_command,
+    parse_config_command,
+    quorum_count_ok,
+    voter_union,
+)
+from .raft_types import Command, delete_command, noop_command, set_command
+from .snapshot import Snapshot, SnapshotReceiver
 
+__all__ = [
+    "Command",
+    "LogEntry",
+    "Message",
+    "RaftNode",
+    "Role",
+    "delete_command",
+    "noop_command",
+    "set_command",
+]
 
-def set_command(key: str, value: Any) -> Command:
-    return {"op": "set", "key": key, "value": value}
-
-
-def delete_command(key: str) -> Command:
-    return {"op": "delete", "key": key}
-
-
-def noop_command() -> Command:
-    return {"op": "noop"}
+_NO_LEADER_CONTACT = -(10**9)
 
 
 @dataclass(frozen=True)
@@ -56,11 +89,13 @@ class Role(Enum):
 class Message:
     """One Raft RPC (request or response)."""
 
-    kind: str  # request_vote | request_vote_reply | append_entries | append_entries_reply
+    kind: str  # request_vote | request_vote_reply | append_entries |
+    #            append_entries_reply | prevote | prevote_reply |
+    #            install_snapshot | install_snapshot_reply
     src: int
     dst: int
     term: int
-    # RequestVote
+    # RequestVote / PreVote
     last_log_index: int = -1
     last_log_term: int = 0
     vote_granted: bool = False
@@ -73,6 +108,25 @@ class Message:
     match_index: int = -1
     conflict_index: int = -1
     conflict_term: int = -1
+    # InstallSnapshot
+    snapshot_index: int = -1
+    snapshot_term: int = 0
+    snapshot_offset: int = 0
+    snapshot_data: bytes = b""
+    snapshot_done: bool = False
+    # ReadIndex: identifies the read whose leadership-confirmation
+    # heartbeat this AppendEntries (or its reply) belongs to.
+    read_id: int = -1
+
+
+@dataclass
+class _PendingRead:
+    """A ReadIndex read waiting for its confirmation heartbeat round."""
+
+    read_index: int
+    term: int
+    acks: set[int]
+    confirmed: bool = False
 
 
 class RaftNode:
@@ -83,17 +137,38 @@ class RaftNode:
         rng: random.Random,
         election_timeout: tuple[int, int] = (15, 30),
         heartbeat_interval: int = 5,
+        *,
+        prevote_enabled: bool = True,
+        check_quorum_enabled: bool = True,
+        snapshot_threshold: Optional[int] = None,
+        snapshot_chunk_bytes: int = 512,
+        initial_config: Optional[Configuration] = None,
     ) -> None:
         self.id = node_id
         self.peers = list(peers)
         self.rng = rng
         self.election_timeout_range = election_timeout
         self.heartbeat_interval = heartbeat_interval
+        self.prevote_enabled = prevote_enabled
+        self.check_quorum_enabled = check_quorum_enabled
+        self.snapshot_threshold = snapshot_threshold
+        self.snapshot_chunk_bytes = snapshot_chunk_bytes
 
         # --- persistent state ---
         self.current_term = 0
         self.voted_for: Optional[int] = None
-        self.log: list[LogEntry] = []
+        self.log: list[LogEntry] = []  # suffix after the snapshot
+        self.snapshot: Optional[Snapshot] = None
+        self.last_included_index = -1
+        self.last_included_term = 0
+
+        # --- configuration (derived from snapshot + log; see _refresh_config)
+        if initial_config is None:
+            initial_config = Config(frozenset([node_id, *peers]))
+        self._snapshot_config: Configuration = initial_config
+        self._snapshot_config_index = -1  # index up to which _snapshot_config is exact
+        self.config: Configuration = initial_config
+        self._latest_config_index = -1  # absolute index of newest config entry
 
         # --- volatile state ---
         self.role = Role.FOLLOWER
@@ -107,29 +182,90 @@ class RaftNode:
         self.next_index: dict[int, int] = {}
         self.match_index: dict[int, int] = {}
         self.votes_received: set[int] = set()
+        self._last_ack: dict[int, int] = {}  # voter -> last ack tick (leader only)
+        self._snapshot_send_offset: dict[int, int] = {}
+        self._snapshot_payload: bytes = b""
+        self._pending_reads: dict[int, _PendingRead] = {}
+        self._next_read_id = 0
+
+        # --- prevote state ---
+        self._in_prevote = False
+        self._prevote_votes: set[int] = set()
+
+        # --- snapshot receiving state ---
+        self._snapshot_receiver = SnapshotReceiver()
 
         self.alive = True
         self.known_leader: Optional[int] = None
+        self._last_leader_contact = _NO_LEADER_CONTACT
         self._election_deadline = 0
         self._next_heartbeat = 0
+        # Diagnostic counters (read by the simulator's report generator).
+        self.stats = {
+            "snapshots_created": 0,
+            "snapshot_installs": 0,
+            "snapshot_chunks_sent": 0,
+            "prevote_rounds": 0,
+            "prevote_wins": 0,
+            "checkquorum_stepdowns": 0,
+            "elections_started": 0,
+            "reads_confirmed": 0,
+        }
         self.reset_election_timer(now=0)
 
     # ------------------------------------------------------------------ util
     @property
     def cluster_size(self) -> int:
-        return len(self.peers) + 1
+        return len(voter_union(self.config))
 
     @property
     def majority(self) -> int:
-        return self.cluster_size // 2 + 1
+        """Simple majority of the *current* configuration's voter union.
+
+        Only used for the degenerate single-configuration shortcut paths;
+        real quorum decisions go through :func:`raftlab.config.is_quorum`.
+        """
+        return len(voter_union(self.config)) // 2 + 1
 
     @property
     def last_log_index(self) -> int:
-        return len(self.log) - 1
+        return self.last_included_index + len(self.log)
 
     @property
     def last_log_term(self) -> int:
-        return self.log[-1].term if self.log else 0
+        return self.log[-1].term if self.log else self.last_included_term
+
+    def _term_at(self, index: int) -> Optional[int]:
+        """Term of the entry at absolute ``index`` (None if compacted away
+        and not the snapshot boundary, or beyond the log)."""
+        if index < 0:
+            return 0
+        if index == self.last_included_index:
+            return self.last_included_term
+        if index < self.last_included_index:
+            entry = self.snapshot.entry_at(index) if self.snapshot else None
+            return entry.term if entry is not None else None
+        pos = index - self.last_included_index - 1
+        if pos >= len(self.log):
+            return None
+        return self.log[pos].term
+
+    def entry_at(self, index: int) -> Optional[LogEntry]:
+        """The log entry at absolute ``index``, wherever it now lives."""
+        if index < 0 or index > self.last_log_index:
+            return None
+        if index <= self.last_included_index:
+            return self.snapshot.entry_at(index) if self.snapshot else None
+        return self.log[index - self.last_included_index - 1]
+
+    def effective_entries(self) -> list[LogEntry]:
+        """The full logical log, snapshot prefix + in-memory suffix."""
+        entries: list[LogEntry] = []
+        for index in range(self.last_log_index + 1):
+            entry = self.entry_at(index)
+            assert entry is not None, f"gap in effective log at {index}"
+            entries.append(entry)
+        return entries
 
     def reset_election_timer(self, now: int) -> None:
         lo, hi = self.election_timeout_range
@@ -142,23 +278,107 @@ class RaftNode:
             self.voted_for = None
         self.role = Role.FOLLOWER
         self.votes_received = set()
+        self._in_prevote = False
+        self._prevote_votes = set()
+        self._pending_reads = {}
         self.reset_election_timer(now)
+
+    # ------------------------------------------------------------- configuration
+    def _refresh_config(self) -> None:
+        """Recompute the effective configuration from snapshot + log.
+
+        The latest configuration *in the log* wins, committed or not
+        (dissertation §4.1).  Called after every log mutation.
+        """
+        config = self._snapshot_config
+        latest_index = self._snapshot_config_index
+        for pos, entry in enumerate(self.log):
+            parsed = parse_config_command(entry.command)
+            if parsed is not None:
+                config = parsed
+                latest_index = self.last_included_index + 1 + pos
+        self.config = config
+        self._latest_config_index = latest_index
+
+    def _config_at(self, index: int) -> Configuration:
+        """Configuration in effect considering only entries up to ``index``."""
+        config = self._snapshot_config
+        for pos, entry in enumerate(self.log):
+            absolute = self.last_included_index + 1 + pos
+            if absolute > index:
+                break
+            parsed = parse_config_command(entry.command)
+            if parsed is not None:
+                config = parsed
+        return config
+
+    def _is_voter(self) -> bool:
+        return self.id in voter_union(self.config)
+
+    def propose_joint_config(self, new_voters: set[int], now: int) -> Optional[int]:
+        """Leader only: append the ``C_old,new`` entry starting a
+        membership change.  Returns its log index."""
+        if not self.alive or self.role is not Role.LEADER:
+            return None
+        if isinstance(self.config, JointConfig):
+            return None  # one reconfiguration at a time (§4.1)
+        old = voter_union(self.config)
+        entry = LogEntry(self.current_term, joint_config_command(old, new_voters))
+        return self._append_local(entry, now)
+
+    def propose_final_config(self, new_voters: set[int], now: int) -> Optional[int]:
+        """Leader only: append the plain ``C_new`` entry completing a
+        membership change that is already in its joint phase."""
+        if not self.alive or self.role is not Role.LEADER:
+            return None
+        if not isinstance(self.config, JointConfig):
+            return None
+        if set(self.config.new) != set(new_voters):
+            return None
+        entry = LogEntry(self.current_term, config_command(new_voters))
+        return self._append_local(entry, now)
+
+    def _append_local(self, entry: LogEntry, now: int) -> int:
+        self.log.append(entry)
+        self._refresh_config()
+        # Give brand-new voters a CheckQuorum grace period: their first
+        # ack is expected within one timeout, like at leader election.
+        for voter in voter_union(self.config):
+            if voter != self.id:
+                self.next_index.setdefault(voter, self.last_log_index + 1)
+                self.match_index.setdefault(voter, -1)
+                self._last_ack.setdefault(voter, now)
+        self._advance_commit_index()
+        return self.last_log_index
 
     # ------------------------------------------------------------- lifecycle
     def crash(self) -> None:
         self.alive = False
 
     def restart(self, now: int) -> None:
-        """Restart with persistent state intact; volatile state rebuilt."""
+        """Restart with persistent state intact; volatile state rebuilt.
+
+        The state machine is rebuilt from the snapshot (if any); log
+        entries after the snapshot are replayed once the leader re-drives
+        ``commit_index`` forward.
+        """
         self.alive = True
         self.role = Role.FOLLOWER
-        self.commit_index = -1
-        self.last_applied = -1
-        self.kv = {}
+        self.commit_index = self.last_included_index
+        self.last_applied = self.last_included_index
+        self.kv = self.snapshot.state_copy() if self.snapshot else {}
         self.votes_received = set()
         self.next_index = {}
         self.match_index = {}
+        self._last_ack = {}
+        self._snapshot_send_offset = {}
+        self._pending_reads = {}
+        self._in_prevote = False
+        self._prevote_votes = set()
+        self._snapshot_receiver.reset()
         self.known_leader = None
+        self._last_leader_contact = _NO_LEADER_CONTACT
+        self._refresh_config()
         self.reset_election_timer(now)
 
     # ----------------------------------------------------------------- clock
@@ -166,22 +386,108 @@ class RaftNode:
         if not self.alive:
             return []
         if self.role is Role.LEADER:
+            if self.check_quorum_enabled and self._quorum_lost(now):
+                # CheckQuorum: a leader cut off from its quorum must not
+                # keep acting as leader.  Step down and let the reachable
+                # majority elect a replacement.
+                self.stats["checkquorum_stepdowns"] += 1
+                self.role = Role.FOLLOWER
+                self.known_leader = None
+                self._pending_reads = {}
+                self.reset_election_timer(now)
+                return []
             if now >= self._next_heartbeat:
                 self._next_heartbeat = now + self.heartbeat_interval
                 return self._broadcast_append_entries()
             return []
         if now >= self._election_deadline:
+            if not self._is_voter():
+                # A server removed from the configuration (or not yet
+                # added) never campaigns: it cannot disrupt the cluster.
+                self.reset_election_timer(now)
+                return []
+            if self.prevote_enabled:
+                return self._start_prevote(now)
             return self._start_election(now)
+        return []
+
+    # -------------------------------------------------------------- elections
+    def _start_prevote(self, now: int) -> list[Message]:
+        """PreVote round: ask "would you vote for me?" *without*
+        incrementing our term, so a disrupted server's repeated attempts
+        cannot inflate terms cluster-wide (dissertation §9.6)."""
+        self._in_prevote = True
+        self.stats["prevote_rounds"] += 1
+        self._prevote_votes = {self.id} if self._is_voter() else set()
+        self.reset_election_timer(now)
+        if is_quorum(self.config, self._prevote_votes):
+            return self._prevote_won(now)
+        would_be_term = self.current_term + 1
+        return [
+            Message(
+                kind="prevote",
+                src=self.id,
+                dst=peer,
+                term=would_be_term,
+                last_log_index=self.last_log_index,
+                last_log_term=self.last_log_term,
+            )
+            for peer in voter_union(self.config)
+            if peer != self.id
+        ]
+
+    def _prevote_won(self, now: int) -> list[Message]:
+        self._in_prevote = False
+        self.stats["prevote_wins"] += 1
+        return self._start_election(now)
+
+    def _on_prevote(self, msg: Message, now: int) -> list[Message]:
+        # Grant only if the candidate could actually win a real election:
+        # its log is at least as up-to-date as ours, its would-be term is
+        # newer than ours, and we have not heard from a live leader within
+        # the minimum election timeout (the anti-disruption condition).
+        granted = False
+        min_timeout = self.election_timeout_range[0]
+        leader_alive = (now - self._last_leader_contact) < min_timeout
+        if (
+            msg.term > self.current_term
+            and self.role is not Role.LEADER
+            and not leader_alive
+            and self._log_is_up_to_date(msg.last_log_term, msg.last_log_index)
+        ):
+            granted = True
+        return [
+            Message(
+                kind="prevote_reply",
+                src=self.id,
+                dst=msg.src,
+                term=self.current_term,
+                vote_granted=granted,
+            )
+        ]
+
+    def _on_prevote_reply(self, msg: Message, now: int) -> list[Message]:
+        if msg.term > self.current_term:
+            # A replier already lives in a newer term: learn it and stop.
+            self._step_down(msg.term, now)
+            return []
+        if not self._in_prevote:
+            return []
+        if msg.vote_granted:
+            self._prevote_votes.add(msg.src)
+            if is_quorum(self.config, self._prevote_votes):
+                return self._prevote_won(now)
         return []
 
     def _start_election(self, now: int) -> list[Message]:
         self.role = Role.CANDIDATE
+        self.stats["elections_started"] += 1
         self.current_term += 1
         self.voted_for = self.id
         self.votes_received = {self.id}
         self.known_leader = None
         self.reset_election_timer(now)
-        if len(self.votes_received) >= self.majority:  # single-node cluster
+        if is_quorum(self.config, self.votes_received):  # single-voter config
             return self._become_leader(now)
         return [
             Message(
@@ -192,18 +498,24 @@ class RaftNode:
                 last_log_index=self.last_log_index,
                 last_log_term=self.last_log_term,
             )
-            for peer in self.peers
+            for peer in voter_union(self.config)
+            if peer != self.id
         ]
 
     def _become_leader(self, now: int) -> list[Message]:
         self.role = Role.LEADER
         self.known_leader = self.id
-        self.next_index = {p: len(self.log) for p in self.peers}
-        self.match_index = {p: -1 for p in self.peers}
+        voters = voter_union(self.config)
+        self.next_index = {p: self.last_log_index + 1 for p in voters if p != self.id}
+        self.match_index = {p: -1 for p in voters if p != self.id}
+        self._last_ack = {p: now for p in voters}
+        self._snapshot_send_offset = {}
+        self._pending_reads = {}
         self._next_heartbeat = now + self.heartbeat_interval
         # No-op entry in the new term: lets the leader commit entries from
         # previous terms indirectly (Raft §5.4.2) and proves leadership.
         self.log.append(LogEntry(term=self.current_term, command=noop_command()))
+        self._refresh_config()
         return self._broadcast_append_entries()
 
     # -------------------------------------------------------------- receiving
@@ -215,6 +527,10 @@ class RaftNode:
             "request_vote_reply": self._on_request_vote_reply,
             "append_entries": self._on_append_entries,
             "append_entries_reply": self._on_append_entries_reply,
+            "prevote": self._on_prevote,
+            "prevote_reply": self._on_prevote_reply,
+            "install_snapshot": self._on_install_snapshot,
+            "install_snapshot_reply": self._on_install_snapshot_reply,
         }[msg.kind]
         return handler(msg, now)
 
@@ -252,10 +568,11 @@ class RaftNode:
             return []
         if msg.vote_granted:
             self.votes_received.add(msg.src)
-            if len(self.votes_received) >= self.majority:
+            if is_quorum(self.config, self.votes_received):
                 return self._become_leader(now)
         return []
 
+    # ----------------------------------------------------------- append entries
     def _on_append_entries(self, msg: Message, now: int) -> list[Message]:
         def reply(success: bool, **kw: Any) -> list[Message]:
             return [
@@ -265,6 +582,7 @@ class RaftNode:
                     dst=msg.src,
                     term=self.current_term,
                     success=success,
+                    read_id=msg.read_id,
                     **kw,
                 )
             ]
@@ -278,36 +596,66 @@ class RaftNode:
         else:
             self.role = Role.FOLLOWER
             self.votes_received = set()
+            self._in_prevote = False
         self.known_leader = msg.src
+        self._last_leader_contact = now
         self.reset_election_timer(now)
 
+        entries = msg.entries
+        prev_index = msg.prev_log_index
+        prev_term = msg.prev_log_term
+
+        # Entries at or below our snapshot boundary are already durable:
+        # drop that prefix of the batch and re-anchor the check there.
+        if prev_index < self.last_included_index:
+            skip = self.last_included_index - prev_index
+            if skip >= len(entries):
+                # The whole batch is compacted history.  Still honour a
+                # newer leader_commit so our state machine can advance.
+                if msg.leader_commit > self.commit_index:
+                    self.commit_index = min(msg.leader_commit, self.last_log_index)
+                    self._apply_committed()
+                return reply(True, match_index=prev_index + len(entries))
+            entries = entries[skip:]
+            prev_index = self.last_included_index
+            prev_term = self.last_included_term
+
         # Log-matching check on the entry preceding the new ones (§5.3).
-        if msg.prev_log_index >= 0:
-            if msg.prev_log_index > self.last_log_index:
-                return reply(False, conflict_index=len(self.log), conflict_term=-1)
-            actual_term = self.log[msg.prev_log_index].term
-            if actual_term != msg.prev_log_term:
-                conflict_index = msg.prev_log_index
-                while conflict_index > 0 and self.log[conflict_index - 1].term == actual_term:
+        if prev_index >= 0:
+            if prev_index > self.last_log_index:
+                return reply(False, conflict_index=self.last_log_index + 1,
+                             conflict_term=-1)
+            actual_term = self._term_at(prev_index)
+            if actual_term != prev_term:
+                conflict_index = prev_index
+                while (
+                    conflict_index - 1 > self.last_included_index
+                    and self._term_at(conflict_index - 1) == actual_term
+                ):
                     conflict_index -= 1
-                return reply(False, conflict_index=conflict_index, conflict_term=actual_term)
+                return reply(False, conflict_index=conflict_index,
+                             conflict_term=actual_term if actual_term is not None else -1)
 
         # Merge entries: overwrite any conflicting suffix, never committed.
-        for offset, entry in enumerate(msg.entries):
-            index = msg.prev_log_index + 1 + offset
-            if index < len(self.log):
-                if self.log[index].term != entry.term:
+        for offset, entry in enumerate(entries):
+            index = prev_index + 1 + offset
+            if index <= self.last_included_index:
+                continue
+            pos = index - self.last_included_index - 1
+            if pos < len(self.log):
+                if self.log[pos].term != entry.term:
                     assert index > self.commit_index, "would overwrite committed entry"
-                    del self.log[index:]
+                    del self.log[pos:]
                     self.log.append(entry)
             else:
                 self.log.append(entry)
+        self._refresh_config()
 
         if msg.leader_commit > self.commit_index:
             self.commit_index = min(msg.leader_commit, self.last_log_index)
             self._apply_committed()
 
-        match = msg.prev_log_index + len(msg.entries)
+        match = prev_index + len(entries)
         return reply(True, match_index=match)
 
     def _on_append_entries_reply(self, msg: Message, now: int) -> list[Message]:
@@ -316,6 +664,16 @@ class RaftNode:
             return []
         if self.role is not Role.LEADER or msg.term != self.current_term:
             return []
+        # Any reply from a voter in our term proves contact (CheckQuorum).
+        self._last_ack[msg.src] = now
+        # ReadIndex: this reply may be a confirmation heartbeat ack.
+        if msg.read_id >= 0 and msg.success:
+            pending = self._pending_reads.get(msg.read_id)
+            if pending is not None and pending.term == self.current_term:
+                pending.acks.add(msg.src)
+                if not pending.confirmed and is_quorum(self.config, pending.acks):
+                    pending.confirmed = True
+                    self.stats["reads_confirmed"] += 1
         if msg.success:
             if msg.match_index > self.match_index.get(msg.src, -1):
                 self.match_index[msg.src] = msg.match_index
@@ -324,17 +682,224 @@ class RaftNode:
                 return self._broadcast_append_entries()
             return []
         # Fast backtracking using the follower's conflict hint (§5.3).
-        next_idx = self.next_index.get(msg.src, len(self.log))
+        next_idx = self.next_index.get(msg.src, self.last_log_index + 1)
         if msg.conflict_term >= 0:
-            # If leader has entries of conflict_term, jump past its last one.
-            leader_indexes = [i for i, e in enumerate(self.log) if e.term == msg.conflict_term]
-            next_idx = (leader_indexes[-1] + 1) if leader_indexes else msg.conflict_index
+            leader_indexes = [
+                i
+                for i in range(self.last_included_index + 1, self.last_log_index + 1)
+                if self._term_at(i) == msg.conflict_term
+            ]
+            if leader_indexes:
+                next_idx = leader_indexes[-1] + 1
+            elif self.last_included_term == msg.conflict_term:
+                next_idx = self.last_included_index + 1
+            else:
+                next_idx = msg.conflict_index
         elif msg.conflict_index >= 0:
             next_idx = msg.conflict_index
         else:
             next_idx -= 1
-        self.next_index[msg.src] = max(0, min(next_idx, len(self.log)))
+        self.next_index[msg.src] = max(0, min(next_idx, self.last_log_index + 1))
         return [self._append_entries_for(msg.src)]
+
+    # --------------------------------------------------------------- snapshots
+    def _maybe_snapshot(self) -> None:
+        """Compact the log into a snapshot once enough applied entries
+        have accumulated past the previous snapshot (§7.1)."""
+        if self.snapshot_threshold is None:
+            return
+        if self.last_applied - self.last_included_index >= self.snapshot_threshold:
+            self._create_snapshot(self.last_applied)
+
+    def _create_snapshot(self, upto_index: int) -> None:
+        if upto_index <= self.last_included_index:
+            return
+        term = self._term_at(upto_index)
+        assert term is not None
+        history = {}
+        for index in range(upto_index + 1):
+            entry = self.entry_at(index)
+            assert entry is not None
+            history[index] = entry
+        snapshot = Snapshot(
+            state=copy.deepcopy(self.kv),
+            last_included_index=upto_index,
+            last_included_term=term,
+            config=self._config_at(upto_index),
+            history=history,
+        )
+        self.snapshot = snapshot
+        self._snapshot_payload = snapshot.to_bytes()
+        self._snapshot_config = snapshot.config
+        self._snapshot_config_index = upto_index
+        # Any InstallSnapshot transfer in flight is now stale: receivers
+        # are assembling the *old* snapshot's bytes.  Forgetting the
+        # send offsets restarts those transfers at offset 0 with the new
+        # snapshot, which receivers correctly treat as a fresh transfer.
+        self._snapshot_send_offset = {}
+        del self.log[: upto_index - self.last_included_index]
+        self.last_included_index = upto_index
+        self.last_included_term = term
+        self.stats["snapshots_created"] += 1
+        self._refresh_config()
+
+    def take_snapshot_now(self) -> Optional[Snapshot]:
+        """Force a snapshot of everything applied so far (used by tests
+        and by operators; the automatic path is :meth:`_maybe_snapshot`)."""
+        if self.last_applied <= self.last_included_index:
+            return self.snapshot
+        self._create_snapshot(self.last_applied)
+        return self.snapshot
+
+    def _snapshot_chunk_for(self, peer: int) -> Message:
+        """Build the next InstallSnapshot chunk for a lagging follower."""
+        if not self._snapshot_payload and self.snapshot is not None:
+            self._snapshot_payload = self.snapshot.to_bytes()
+        offset = self._snapshot_send_offset.get(peer, 0)
+        if offset >= len(self._snapshot_payload):
+            offset = 0
+        chunk = self._snapshot_payload[offset : offset + self.snapshot_chunk_bytes]
+        done = offset + len(chunk) >= len(self._snapshot_payload)
+        self.stats["snapshot_chunks_sent"] += 1
+        return Message(
+            kind="install_snapshot",
+            src=self.id,
+            dst=peer,
+            term=self.current_term,
+            snapshot_index=self.last_included_index,
+            snapshot_term=self.last_included_term,
+            snapshot_offset=offset,
+            snapshot_data=chunk,
+            snapshot_done=done,
+        )
+
+    def _on_install_snapshot(self, msg: Message, now: int) -> list[Message]:
+        def reply(success: bool, **kw: Any) -> list[Message]:
+            # Report the snapshot this node is *assembling* (or, when
+            # idle, the one it has installed) so the leader can tell a
+            # resync within the current transfer from a stale transfer
+            # of an older snapshot.
+            assembling = (
+                self._snapshot_receiver.snapshot_index
+                if self._snapshot_receiver.active
+                else self.last_included_index
+            )
+            return [
+                Message(
+                    kind="install_snapshot_reply",
+                    src=self.id,
+                    dst=msg.src,
+                    term=self.current_term,
+                    success=success,
+                    snapshot_index=assembling,
+                    snapshot_offset=self._snapshot_receiver.received,
+                    **kw,
+                )
+            ]
+
+        if msg.term < self.current_term:
+            return reply(False)
+        if msg.term > self.current_term:
+            self._step_down(msg.term, now)
+        else:
+            self.role = Role.FOLLOWER
+            self.votes_received = set()
+            self._in_prevote = False
+        self.known_leader = msg.src
+        self._last_leader_contact = now
+        self.reset_election_timer(now)
+
+        if msg.snapshot_index <= self.last_included_index:
+            # We already cover this snapshot; tell the leader to move on.
+            return reply(True, match_index=self.last_included_index)
+
+        accepted, snapshot = self._snapshot_receiver.offer(
+            snapshot_index=msg.snapshot_index,
+            snapshot_term=msg.snapshot_term,
+            offset=msg.snapshot_offset,
+            data=msg.snapshot_data,
+            done=msg.snapshot_done,
+        )
+        if not accepted:
+            return reply(False)
+        if snapshot is None:
+            return reply(True, match_index=-1)  # chunk buffered; send more
+        self._install_snapshot(snapshot)
+        return reply(True, match_index=self.last_included_index)
+
+    def _install_snapshot(self, snapshot: Snapshot) -> None:
+        """Replace local state with ``snapshot`` (Raft §7.5).
+
+        If our log contains an entry at the snapshot's last index with the
+        same term, the suffix after it is retained; otherwise the whole
+        log is discarded — the snapshot subsumes it either way.
+        """
+        index = snapshot.last_included_index
+        retain_from = index + 1
+        if self._term_at(index) == snapshot.last_included_term and index <= self.last_log_index:
+            suffix = [
+                self.entry_at(i)
+                for i in range(retain_from, self.last_log_index + 1)
+            ]
+            assert all(e is not None for e in suffix)
+            self.log = list(suffix)  # type: ignore[arg-type]
+        else:
+            self.log = []
+        self.snapshot = snapshot
+        self._snapshot_payload = snapshot.to_bytes()
+        self._snapshot_config = snapshot.config
+        self._snapshot_config_index = index
+        self.last_included_index = index
+        self.last_included_term = snapshot.last_included_term
+        self.kv = snapshot.state_copy()
+        for i in range(index + 1):
+            entry = snapshot.entry_at(i)
+            if entry is not None:
+                self.applied_history[i] = copy.deepcopy(entry.command)
+        if self.commit_index < index:
+            self.commit_index = index
+        if self.last_applied < index:
+            self.last_applied = index
+        self.stats["snapshot_installs"] += 1
+        self._refresh_config()
+
+    def _on_install_snapshot_reply(self, msg: Message, now: int) -> list[Message]:
+        if msg.term > self.current_term:
+            self._step_down(msg.term, now)
+            return []
+        if self.role is not Role.LEADER or msg.term != self.current_term:
+            return []
+        self._last_ack[msg.src] = now
+        if msg.success and msg.match_index >= self.last_included_index and (
+            msg.match_index >= 0 and msg.snapshot_offset == 0
+        ):
+            # Follower now covers our snapshot: resume AppendEntries.
+            self.match_index[msg.src] = max(
+                self.match_index.get(msg.src, -1), self.last_included_index
+            )
+            self.next_index[msg.src] = self.last_included_index + 1
+            self._snapshot_send_offset[msg.src] = 0
+            if self._advance_commit_index():
+                return self._broadcast_append_entries()
+            return [self._append_entries_for(msg.src)]
+        if msg.success:
+            # Partial progress: send the next chunk from where the
+            # follower says it is.
+            self._snapshot_send_offset[msg.src] = msg.snapshot_offset
+            return [self._snapshot_chunk_for(msg.src)]
+        # Rejected.  Two cases, distinguished by the snapshot index the
+        # follower reports it is assembling:
+        # - Same snapshot as ours: it hit a gap (a stale duplicate chunk
+        #   truncated its buffer).  Resync to the follower's true byte
+        #   count and continue from there.
+        # - An older snapshot: its byte count is meaningless for our
+        #   payload.  Restart at offset 0, which receivers treat as a
+        #   fresh transfer for the current snapshot.
+        if msg.snapshot_index == self.last_included_index:
+            self._snapshot_send_offset[msg.src] = msg.snapshot_offset
+        else:
+            self._snapshot_send_offset[msg.src] = 0
+        return [self._snapshot_chunk_for(msg.src)]
 
     # ---------------------------------------------------------------- leader
     def client_command(self, command: Command, now: int) -> Optional[int]:
@@ -343,13 +908,22 @@ class RaftNode:
             return None
         self.log.append(LogEntry(term=self.current_term, command=copy.deepcopy(command)))
         index = self.last_log_index
+        self._refresh_config()
         self._advance_commit_index()  # single-node / already-majority case
         return index
 
-    def _append_entries_for(self, peer: int) -> Message:
-        next_idx = self.next_index.get(peer, len(self.log))
+    def _append_entries_for(self, peer: int, read_id: int = -1) -> Message:
+        next_idx = self.next_index.get(peer, self.last_log_index + 1)
+        if next_idx <= self.last_included_index:
+            # The entries this follower needs have been compacted away:
+            # bring it up to date with a snapshot instead (§7.5).  A
+            # pending read confirmation rides along on the next regular
+            # heartbeat once the follower is caught up.
+            return self._snapshot_chunk_for(peer)
         prev_index = next_idx - 1
-        prev_term = self.log[prev_index].term if prev_index >= 0 else 0
+        prev_term = self._term_at(prev_index)
+        assert prev_term is not None
+        start = next_idx - self.last_included_index - 1
         return Message(
             kind="append_entries",
             src=self.id,
@@ -357,12 +931,17 @@ class RaftNode:
             term=self.current_term,
             prev_log_index=prev_index,
             prev_log_term=prev_term,
-            entries=tuple(self.log[next_idx:]),
+            entries=tuple(self.log[start:]),
             leader_commit=self.commit_index,
+            read_id=read_id,
         )
 
-    def _broadcast_append_entries(self) -> list[Message]:
-        return [self._append_entries_for(peer) for peer in self.peers]
+    def _broadcast_append_entries(self, read_id: int = -1) -> list[Message]:
+        return [
+            self._append_entries_for(peer, read_id=read_id)
+            for peer in voter_union(self.config)
+            if peer != self.id
+        ]
 
     def broadcast(self) -> list[Message]:
         """Force an immediate AppendEntries round (used after client writes)."""
@@ -371,13 +950,16 @@ class RaftNode:
         return []
 
     def _advance_commit_index(self) -> bool:
-        """Commit the highest current-term index replicated on a majority."""
+        """Commit the highest current-term index replicated on a quorum
+        of the *current* configuration (joint quorums while reconfiguring)."""
         advanced = False
+        counts = dict(self.match_index)
+        counts[self.id] = self.last_log_index
         for index in range(self.last_log_index, self.commit_index, -1):
-            if self.log[index].term != self.current_term:
+            entry = self.entry_at(index)
+            if entry is None or entry.term != self.current_term:
                 continue  # only commit current-term entries directly (§5.4.2)
-            replicas = 1 + sum(1 for m in self.match_index.values() if m >= index)
-            if replicas >= self.majority:
+            if quorum_count_ok(self.config, counts, index):
                 self.commit_index = index
                 advanced = True
                 break
@@ -385,19 +967,134 @@ class RaftNode:
             self._apply_committed()
         return advanced
 
+    # ------------------------------------------------------------ quorum / lease
+    def _quorum_ack_time(self, now: int) -> int:
+        """The most recent tick by which a quorum of voters had all
+        acknowledged this leader.  For a joint configuration this is the
+        older of the two sides' quorum times (both must be fresh)."""
+
+        def side_time(voters: frozenset[int]) -> int:
+            times = sorted(
+                (now if v == self.id else self._last_ack.get(v, _NO_LEADER_CONTACT))
+                for v in voters
+            )
+            # The (majority)-th largest time: at that tick, a majority had
+            # acked at least that recently.
+            majority = len(voters) // 2 + 1
+            return times[-majority]
+
+        if isinstance(self.config, JointConfig):
+            return min(side_time(self.config.old), side_time(self.config.new))
+        return side_time(self.config.voters)  # type: ignore[union-attr]
+
+    def _quorum_lost(self, now: int) -> bool:
+        return now - self._quorum_ack_time(now) > self.election_timeout_range[0]
+
+    def lease_valid(self, now: int) -> bool:
+        """Is this leader's read lease still valid?
+
+        The lease is conservatively shorter than the minimum election
+        timeout: if a quorum acknowledged us within that window, no other
+        server can have timed out, campaigned, and won in the meantime
+        (assuming bounded clock drift — the standard lease caveat).
+        """
+        if self.role is not Role.LEADER or not self.alive:
+            return False
+        return now - self._quorum_ack_time(now) < self.election_timeout_range[0]
+
+    # ------------------------------------------------------------------- reads
+    def begin_read(self, now: int) -> Optional[int]:
+        """Start a ReadIndex read.  Returns a read id, or None if not leader.
+
+        The read index is the leader's current commit index; the read may
+        be served once a heartbeat round confirms (to a quorum) that this
+        node is still leader in the same term, and the state machine has
+        applied up to the read index.
+        """
+        if not self.alive or self.role is not Role.LEADER:
+            return None
+        self._next_read_id += 1
+        read_id = self._next_read_id
+        self._pending_reads[read_id] = _PendingRead(
+            read_index=self.commit_index,
+            term=self.current_term,
+            acks={self.id},
+        )
+        if is_quorum(self.config, {self.id}):  # single-voter cluster
+            self._pending_reads[read_id].confirmed = True
+        return read_id
+
+    def read_heartbeat(self, read_id: int) -> list[Message]:
+        """The confirmation heartbeat round for a pending ReadIndex read."""
+        if self.role is not Role.LEADER or read_id not in self._pending_reads:
+            return []
+        return self._broadcast_append_entries(read_id=read_id)
+
+    def read_status(self, read_id: int) -> str:
+        """'confirmed' | 'pending' | 'lost' (leadership given up)."""
+        pending = self._pending_reads.get(read_id)
+        if pending is None:
+            return "lost"
+        return "confirmed" if pending.confirmed else "pending"
+
+    def read_index_of(self, read_id: int) -> int:
+        pending = self._pending_reads.get(read_id)
+        return pending.read_index if pending is not None else -1
+
+    def read_value(self, read_id: int, key: str) -> tuple[bool, Any]:
+        """Serve a ReadIndex read once confirmed and applied.
+
+        Returns ``(False, None)`` while the read is not yet safe to serve
+        — callers must treat that as "retry / redirect", never as a value.
+        """
+        pending = self._pending_reads.get(read_id)
+        if pending is None or not pending.confirmed:
+            return False, None
+        if self.role is not Role.LEADER or pending.term != self.current_term:
+            return False, None
+        if self.last_applied < pending.read_index:
+            return False, None
+        return True, copy.deepcopy(self.kv.get(key))
+
+    def lease_read(self, key: str, now: int) -> tuple[bool, Any]:
+        """Serve a read under the leader lease, if the lease is valid and
+        the state machine is caught up with the commit index."""
+        if not self.lease_valid(now):
+            return False, None
+        if self.last_applied < self.commit_index:
+            return False, None
+        return True, copy.deepcopy(self.kv.get(key))
+
     # ------------------------------------------------------------ state machine
     def _apply_committed(self) -> None:
         while self.last_applied < self.commit_index:
             self.last_applied += 1
-            entry = self.log[self.last_applied]
+            entry = self.entry_at(self.last_applied)
+            assert entry is not None, f"no entry at applied index {self.last_applied}"
             cmd = entry.command
             if cmd.get("op") == "set":
                 self.kv[cmd["key"]] = copy.deepcopy(cmd["value"])
             elif cmd.get("op") == "delete":
                 self.kv.pop(cmd["key"], None)
-            # noop: no state change
+            # noop / config entries: no key-value state change.  Config
+            # entries take effect through _refresh_config on log append.
             previous = self.applied_history.get(self.last_applied)
             assert previous is None or previous == cmd, (
                 f"state machine safety violated at index {self.last_applied}"
             )
             self.applied_history[self.last_applied] = copy.deepcopy(cmd)
+        self._maybe_snapshot()
+        self._check_removed_leader()
+
+    def _check_removed_leader(self) -> None:
+        """A leader that has been removed by a *committed* plain config
+        steps down (dissertation §4.2.2); a removed follower simply never
+        campaigns again (enforced in :meth:`tick`)."""
+        if self.role is not Role.LEADER:
+            return
+        if isinstance(self.config, JointConfig):
+            return  # still a member of the old side until the change finalizes
+        if self._latest_config_index <= self.commit_index and not self._is_voter():
+            self.role = Role.FOLLOWER
+            self.known_leader = None
+            self._pending_reads = {}

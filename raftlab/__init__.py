@@ -1,6 +1,16 @@
 """RaftLab — Raft consensus + deterministic fault-injection simulator."""
 
+from .config import (
+    Config,
+    Configuration,
+    JointConfig,
+    config_command,
+    is_quorum,
+    joint_config_command,
+    parse_config_command,
+)
 from .invariants import History, InvariantViolation, check_all
+from .network import NetworkConfig, NetworkModel
 from .raft import (
     LogEntry,
     Message,
@@ -10,22 +20,40 @@ from .raft import (
     noop_command,
     set_command,
 )
-from .simulator import Metrics, NetworkConfig, Simulator, chaos_run
+from .report import MutantResult, SeedResult, SweepReport, generate_report, run_sweep
+from .simulator import Metrics, ReadResult, Simulator, chaos_run
+from .snapshot import Snapshot, SnapshotReceiver
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __all__ = [
+    "Config",
+    "Configuration",
     "History",
     "InvariantViolation",
+    "JointConfig",
     "LogEntry",
     "Message",
     "Metrics",
+    "MutantResult",
     "NetworkConfig",
+    "NetworkModel",
     "RaftNode",
+    "ReadResult",
     "Role",
+    "SeedResult",
     "Simulator",
+    "Snapshot",
+    "SnapshotReceiver",
+    "SweepReport",
     "chaos_run",
     "check_all",
+    "config_command",
     "delete_command",
+    "generate_report",
+    "is_quorum",
+    "joint_config_command",
     "noop_command",
+    "parse_config_command",
+    "run_sweep",
     "set_command",
 ]
