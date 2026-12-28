@@ -53,7 +53,14 @@ from .config import (
     quorum_count_ok,
     voter_union,
 )
-from .raft_types import Command, delete_command, noop_command, set_command
+from .raft_types import (
+    Command,
+    append_command,
+    delete_command,
+    noop_command,
+    session_command,
+    set_command,
+)
 from .snapshot import Snapshot, SnapshotReceiver
 
 __all__ = [
@@ -62,8 +69,10 @@ __all__ = [
     "Message",
     "RaftNode",
     "Role",
+    "append_command",
     "delete_command",
     "noop_command",
+    "session_command",
     "set_command",
 ]
 
@@ -177,6 +186,16 @@ class RaftNode:
         self.kv: dict[str, Any] = {}
         # Full apply history (kept across restarts) for invariant checking.
         self.applied_history: dict[int, Command] = {}
+
+        # --- client sessions (dissertation §8): exactly-once execution ---
+        # session_table: client_id -> {"seq": latest executed seq,
+        # "result": its result}.  session_results: (client_id, seq) ->
+        # result, for every executed pair.  Both are deterministic
+        # functions of the applied log, so every replica builds identical
+        # tables; both are folded into snapshots so dedup survives
+        # compaction and restarts.
+        self.session_table: dict[str, dict[str, Any]] = {}
+        self.session_results: dict[tuple[str, int], Any] = {}
 
         # --- leader volatile state ---
         self.next_index: dict[int, int] = {}
@@ -367,6 +386,12 @@ class RaftNode:
         self.commit_index = self.last_included_index
         self.last_applied = self.last_included_index
         self.kv = self.snapshot.state_copy() if self.snapshot else {}
+        if self.snapshot is not None:
+            self.session_table = copy.deepcopy(self.snapshot.session_table)
+            self.session_results = copy.deepcopy(self.snapshot.session_results)
+        else:
+            self.session_table = {}
+            self.session_results = {}
         self.votes_received = set()
         self.next_index = {}
         self.match_index = {}
@@ -727,6 +752,8 @@ class RaftNode:
             last_included_term=term,
             config=self._config_at(upto_index),
             history=history,
+            session_table=copy.deepcopy(self.session_table),
+            session_results=copy.deepcopy(self.session_results),
         )
         self.snapshot = snapshot
         self._snapshot_payload = snapshot.to_bytes()
@@ -852,6 +879,8 @@ class RaftNode:
         self.last_included_index = index
         self.last_included_term = snapshot.last_included_term
         self.kv = snapshot.state_copy()
+        self.session_table = copy.deepcopy(snapshot.session_table)
+        self.session_results = copy.deepcopy(snapshot.session_results)
         for i in range(index + 1):
             entry = snapshot.entry_at(i)
             if entry is not None:
@@ -911,6 +940,28 @@ class RaftNode:
         self._refresh_config()
         self._advance_commit_index()  # single-node / already-majority case
         return index
+
+    def client_session_command(
+        self, client_id: str, seq: int, inner: Command, now: int
+    ) -> Optional[int]:
+        """Append ``inner`` under the ``(client_id, seq)`` session envelope.
+
+        The client retries the same pair until :meth:`session_result`
+        reports the recorded result; retries are safe because the state
+        machine executes each pair at most once (see
+        :meth:`_execute_session`).  Returns the log index of *this*
+        attempt's entry, or None if not leader.
+        """
+        return self.client_command(session_command(client_id, seq, inner), now)
+
+    def session_result(self, client_id: str, seq: int) -> tuple[bool, Any]:
+        """``(True, recorded result)`` once this node has applied the
+        entry for ``(client_id, seq)``; ``(False, None)`` before that.
+        Every replica records the same result for the same pair."""
+        key = (str(client_id), int(seq))
+        if key in self.session_results:
+            return True, copy.deepcopy(self.session_results[key])
+        return False, None
 
     def _append_entries_for(self, peer: int, read_id: int = -1) -> Message:
         next_idx = self.next_index.get(peer, self.last_log_index + 1)
@@ -1066,18 +1117,68 @@ class RaftNode:
         return True, copy.deepcopy(self.kv.get(key))
 
     # ------------------------------------------------------------ state machine
+    def _execute(self, cmd: Command) -> Any:
+        """Execute one state-machine command and return its result.
+
+        ``set`` returns the value written, ``delete`` whether the key
+        existed, ``append`` the new list length (None when the key holds
+        a non-list).  ``session`` commands route through the exactly-once
+        session table; ``noop``/config commands have no key-value effect
+        and return None (config takes effect via ``_refresh_config``).
+        """
+        op = cmd.get("op")
+        if op == "session":
+            return self._execute_session(cmd)
+        if op == "set":
+            self.kv[cmd["key"]] = copy.deepcopy(cmd["value"])
+            return copy.deepcopy(cmd["value"])
+        if op == "delete":
+            existed = cmd["key"] in self.kv
+            self.kv.pop(cmd["key"], None)
+            return existed
+        if op == "append":
+            current = self.kv.get(cmd["key"])
+            if current is None:
+                self.kv[cmd["key"]] = [copy.deepcopy(cmd["value"])]
+                return 1
+            if not isinstance(current, list):
+                return None
+            current.append(copy.deepcopy(cmd["value"]))
+            return len(current)
+        return None
+
+    def _execute_session(self, cmd: Command) -> Any:
+        """Execute a session-wrapped command at most once (dissertation §8).
+
+        A ``(client, seq)`` pair that has executed before — on this
+        replica, which by State Machine Safety means on every replica —
+        returns its recorded result without touching the state machine.
+        This is what makes client retries safe: a retry is a *new log
+        entry* carrying the same pair, and dedup happens here, at apply
+        time, identically everywhere.
+        """
+        client = str(cmd["client"])
+        seq = int(cmd["seq"])
+        key = (client, seq)
+        if key in self.session_results:
+            return self.session_results[key]
+        result = self._execute(cmd["cmd"])
+        self.session_results[key] = copy.deepcopy(result)
+        latest = self.session_table.get(client)
+        if latest is None or seq > latest["seq"]:
+            self.session_table[client] = {
+                "seq": seq,
+                "result": copy.deepcopy(result),
+            }
+        return result
+
     def _apply_committed(self) -> None:
         while self.last_applied < self.commit_index:
             self.last_applied += 1
             entry = self.entry_at(self.last_applied)
             assert entry is not None, f"no entry at applied index {self.last_applied}"
             cmd = entry.command
-            if cmd.get("op") == "set":
-                self.kv[cmd["key"]] = copy.deepcopy(cmd["value"])
-            elif cmd.get("op") == "delete":
-                self.kv.pop(cmd["key"], None)
-            # noop / config entries: no key-value state change.  Config
-            # entries take effect through _refresh_config on log append.
+            self._execute(cmd)
             previous = self.applied_history.get(self.last_applied)
             assert previous is None or previous == cmd, (
                 f"state machine safety violated at index {self.last_applied}"
