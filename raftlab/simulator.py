@@ -1,34 +1,37 @@
 """Deterministic discrete-event simulator with fault injection.
 
 Time advances in ticks.  Every source of randomness (election timeouts,
-message delay/drop/duplicate, chaos schedule) draws from one seeded RNG, so
+message delay/drop/duplicate, chaos schedule) draws from one seeded RNG —
+via the :class:`~raftlab.network.NetworkModel` for wire decisions — so
 ``Simulator(..., seed=7)`` replays bit-for-bit on any machine.
 
 Faults supported:
 
 * message **delay** (uniform in a range; variable delay also reorders),
-* message **drop** and **duplicate** with configurable probabilities,
+  **drop** and **duplicate** with configurable probabilities,
 * **partitions** — arbitrary group splits; cross-group traffic is dropped,
-* node **crash / restart** — persistent Raft state survives, volatile resets.
+* **asymmetric partitions** — traffic one way only,
+* **clock skew / drift** per node (see :mod:`raftlab.network`),
+* node **crash / restart** — persistent Raft state survives, volatile resets,
+* **membership churn** — servers can be added at runtime and the cluster
+  reconfigured through joint consensus (see :mod:`raftlab.config`).
+
+The simulator also exposes the client-facing operations a real deployment
+would route through a leader: writes (:meth:`Simulator.client_write`) and
+linearizable reads (:meth:`Simulator.client_read`, ReadIndex or lease).
 """
 
 from __future__ import annotations
 
 import heapq
 import random
-from dataclasses import dataclass, field
-from typing import Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
+from .config import Configuration, voter_union
 from .invariants import History, check_all
+from .network import NetworkConfig, NetworkModel
 from .raft import Command, Message, RaftNode, Role
-
-
-@dataclass
-class NetworkConfig:
-    min_delay: int = 1
-    max_delay: int = 3
-    drop_probability: float = 0.0
-    duplicate_probability: float = 0.0
 
 
 @dataclass
@@ -38,9 +41,28 @@ class Metrics:
     dropped: int = 0
     duplicated: int = 0
     partitioned_drops: int = 0
+    asymmetric_drops: int = 0
+    reordered: int = 0
     elections: int = 0
     client_writes: int = 0
     client_writes_rejected: int = 0
+    reads_served: int = 0
+    reads_rejected: int = 0
+
+
+@dataclass
+class ReadResult:
+    """Outcome of a linearizable read attempt.
+
+    ``ok`` False means the read was *rejected* (no leader, leadership not
+    confirmed, lease expired) — never that the key is missing.  A served
+    read of a missing key returns ``ok=True, value=None``.
+    """
+
+    ok: bool
+    value: Any = None
+    leader_id: Optional[int] = None
+    read_index: int = -1
 
 
 class Simulator:
@@ -52,32 +74,59 @@ class Simulator:
         election_timeout: tuple[int, int] = (15, 30),
         heartbeat_interval: int = 5,
         record_timeline: bool = True,
+        *,
+        node_class: type[RaftNode] = RaftNode,
+        prevote_enabled: bool = True,
+        check_quorum_enabled: bool = True,
+        snapshot_threshold: Optional[int] = None,
+        snapshot_chunk_bytes: int = 512,
     ) -> None:
         if cluster_size < 1:
             raise ValueError("cluster_size must be >= 1")
         self.rng = random.Random(seed)
         self.seed = seed
-        self.network = network or NetworkConfig()
+        self.model = NetworkModel(self.rng, network or NetworkConfig())
+        self.network = self.model.config  # backwards-compatible alias
+        self.node_class = node_class
+        self._node_kwargs = dict(
+            election_timeout=election_timeout,
+            heartbeat_interval=heartbeat_interval,
+            prevote_enabled=prevote_enabled,
+            check_quorum_enabled=check_quorum_enabled,
+            snapshot_threshold=snapshot_threshold,
+            snapshot_chunk_bytes=snapshot_chunk_bytes,
+        )
         self.now = 0
         self.nodes = [
-            RaftNode(
-                node_id=i,
-                peers=[j for j in range(cluster_size) if j != i],
-                rng=self.rng,
-                election_timeout=election_timeout,
-                heartbeat_interval=heartbeat_interval,
-            )
+            self._make_node(i, [j for j in range(cluster_size) if j != i])
             for i in range(cluster_size)
         ]
         self._queue: list[tuple[int, int, Message]] = []
         self._seq = 0
-        self._blocked: set[tuple[int, int]] = set()
         self.metrics = Metrics()
         self.history = History()
         self._seen_leaders: set[tuple[int, int]] = set()
         self.timeline: list[str] = []
         self.record_timeline = record_timeline
         self._prev_roles = [n.role for n in self.nodes]
+
+    def _make_node(
+        self,
+        node_id: int,
+        peers: list[int],
+        initial_config: Optional[Configuration] = None,
+    ) -> RaftNode:
+        return self.node_class(
+            node_id=node_id,
+            peers=peers,
+            rng=self.rng,
+            initial_config=initial_config,
+            **self._node_kwargs,
+        )
+
+    def _local(self, node_id: int) -> int:
+        """Node ``node_id``'s (possibly skewed) view of the current tick."""
+        return self.model.local_now(node_id, self.now)
 
     # ------------------------------------------------------------- inspection
     def leader(self) -> Optional[RaftNode]:
@@ -88,56 +137,147 @@ class Simulator:
     def leaders(self) -> list[RaftNode]:
         return [n for n in self.nodes if n.alive and n.role is Role.LEADER]
 
+    def current_config(self) -> Configuration:
+        """The freshest configuration known (the leader's, if any)."""
+        leader = self.leader()
+        if leader is not None:
+            return leader.config
+        return self.nodes[0].config
+
     def log(self, event: str) -> None:
         if self.record_timeline:
             self.timeline.append(f"t={self.now:>4}  {event}")
 
+    def aggregate_node_stats(self) -> dict[str, int]:
+        """Sum the per-node diagnostic counters (snapshots, prevotes, …)."""
+        totals: dict[str, int] = {}
+        for node in self.nodes:
+            for key, value in node.stats.items():
+                totals[key] = totals.get(key, 0) + value
+        return totals
+
     # ---------------------------------------------------------------- faults
     def partition(self, groups: list[list[int]]) -> None:
         """Block all traffic between different groups."""
-        self._blocked = set()
-        owner: dict[int, int] = {}
-        for gi, group in enumerate(groups):
-            for node_id in group:
-                owner[node_id] = gi
-        for a in range(len(self.nodes)):
-            for b in range(len(self.nodes)):
-                if a != b and owner.get(a, -1) != owner.get(b, -2):
-                    self._blocked.add((a, b))
+        self.model.block_between_groups(groups)
         self.log(f"PARTITION {groups}")
 
+    def partition_one_way(self, src_group: list[int], dst_group: list[int]) -> None:
+        """Asymmetric partition: ``src_group -> dst_group`` traffic is
+        dropped; the reverse direction keeps flowing."""
+        self.model.block_one_way(src_group, dst_group)
+        self.log(f"PARTITION one-way {src_group} -/-> {dst_group}")
+
+    def block_directed(self, src: int, dst: int) -> None:
+        self.model.block(src, dst)
+
     def heal(self) -> None:
-        if self._blocked:
-            self.log("HEAL partition")
-        self._blocked = set()
+        self.model.heal()
+        self.log("HEAL partition")
+
+    def set_clock_skew(self, node_id: int, offset: float) -> None:
+        self.model.set_clock_skew(node_id, offset)
+        self.log(f"CLOCK SKEW node {node_id} offset={offset:+}")
+
+    def set_clock_drift(self, node_id: int, drift_per_tick: float) -> None:
+        self.model.set_clock_drift(node_id, drift_per_tick)
+        self.log(f"CLOCK DRIFT node {node_id} drift={drift_per_tick:+}/tick")
 
     def crash(self, node_id: int) -> None:
         self.nodes[node_id].crash()
         self.log(f"CRASH node {node_id}")
 
     def restart(self, node_id: int) -> None:
-        self.nodes[node_id].restart(self.now)
-        self.log(f"RESTART node {node_id} (term={self.nodes[node_id].current_term}, "
-                 f"log={len(self.nodes[node_id].log)} entries)")
+        self.nodes[node_id].restart(self._local(node_id))
+        node = self.nodes[node_id]
+        self.log(f"RESTART node {node_id} (term={node.current_term}, "
+                 f"log={node.last_log_index + 1} entries, "
+                 f"snapshot@{node.last_included_index})")
+
+    # ------------------------------------------------------------- membership
+    def add_server(self) -> int:
+        """Start a brand-new, empty server and return its id.
+
+        The server is *not* a voter yet: it joins the configuration only
+        through a joint-consensus reconfiguration that names it.  Until
+        then it never campaigns (it is not in its own configuration).
+        """
+        new_id = len(self.nodes)
+        for node in self.nodes:
+            node.peers.append(new_id)
+        node = self._make_node(
+            new_id,
+            peers=list(range(new_id)),
+            initial_config=self.current_config(),
+        )
+        self.nodes.append(node)
+        self._prev_roles.append(node.role)
+        self.log(f"ADD SERVER node {new_id} (not yet a voter)")
+        return new_id
+
+    def begin_reconfiguration(self, new_voters: set[int]) -> Optional[int]:
+        """Phase 1 of joint consensus: the leader appends ``C_old,new``.
+
+        Returns the joint entry's log index, or None if there is no leader
+        or a reconfiguration is already in flight.
+        """
+        leader = self.leader()
+        if leader is None:
+            return None
+        index = leader.propose_joint_config(set(new_voters), self._local(leader.id))
+        if index is None:
+            return None
+        self.log(f"RECONFIGURE joint -> {sorted(new_voters)} at index {index} "
+                 f"(leader {leader.id})")
+        self._send(leader.broadcast())
+        return index
+
+    def finish_reconfiguration(self, new_voters: set[int]) -> Optional[int]:
+        """Phase 2: the leader appends the plain ``C_new`` entry.
+
+        Safe to call on a *different* leader than phase 1: if leadership
+        changed mid-reconfiguration, the new leader's log already carries
+        the joint entry, and it can finalize the change itself.
+        """
+        leader = self.leader()
+        if leader is None:
+            return None
+        index = leader.propose_final_config(set(new_voters), self._local(leader.id))
+        if index is None:
+            return None
+        self.log(f"RECONFIGURE final -> {sorted(new_voters)} at index {index} "
+                 f"(leader {leader.id})")
+        self._send(leader.broadcast())
+        return index
+
+    def reconfigure(self, new_voters: set[int], max_ticks: int = 3000) -> bool:
+        """Drive a full joint-consensus reconfiguration to commitment."""
+        joint_index = self.begin_reconfiguration(new_voters)
+        if joint_index is None:
+            return False
+        if not self.run_until(lambda s: s.is_committed(joint_index), max_ticks):
+            return False
+        final_index = self.finish_reconfiguration(new_voters)
+        if final_index is None:
+            return False
+        return self.run_until(lambda s: s.is_committed(final_index), max_ticks)
 
     # --------------------------------------------------------------- network
     def _send(self, messages: list[Message]) -> None:
         for msg in messages:
-            self.metrics.sent += 1
-            if (msg.src, msg.dst) in self._blocked:
-                self.metrics.partitioned_drops += 1
-                continue
-            if self.rng.random() < self.network.drop_probability:
-                self.metrics.dropped += 1
-                continue
-            copies = 1
-            if self.rng.random() < self.network.duplicate_probability:
-                copies = 2
-                self.metrics.duplicated += 1
-            for _ in range(copies):
-                delay = self.rng.randint(self.network.min_delay, self.network.max_delay)
+            for delay in self.model.transmit(msg.src, msg.dst):
                 self._seq += 1
                 heapq.heappush(self._queue, (self.now + delay, self._seq, msg))
+
+    def _sync_metrics(self) -> None:
+        stats = self.model.stats
+        self.metrics.sent = stats.sent
+        self.metrics.delivered = stats.delivered
+        self.metrics.dropped = stats.dropped
+        self.metrics.duplicated = stats.duplicated
+        self.metrics.partitioned_drops = stats.partitioned_drops
+        self.metrics.asymmetric_drops = stats.asymmetric_drops
+        self.metrics.reordered = stats.reordered
 
     # ------------------------------------------------------------ client API
     def client_write(self, command: Command, node_id: Optional[int] = None) -> Optional[tuple[int, int]]:
@@ -152,7 +292,7 @@ class Simulator:
             self.metrics.client_writes_rejected += 1
             self.log(f"CLIENT {command} rejected: no leader")
             return None
-        index = target.client_command(command, self.now)
+        index = target.client_command(command, self._local(target.id))
         if index is None:
             self.metrics.client_writes_rejected += 1
             self.log(f"CLIENT {command} rejected by node {target.id} (not leader)")
@@ -162,22 +302,77 @@ class Simulator:
         self._send(target.broadcast())
         return target.id, index
 
+    def client_read(
+        self,
+        key: str,
+        mode: str = "readindex",
+        node_id: Optional[int] = None,
+        max_ticks: int = 600,
+    ) -> ReadResult:
+        """Linearizable read of ``key`` from the leader.
+
+        ``mode="readindex"`` runs the ReadIndex protocol: the leader takes
+        its current commit index, confirms leadership with a heartbeat
+        round to a quorum, and serves the read once its state machine has
+        applied up to that index.  ``mode="lease"`` serves locally if the
+        leader's lease is still valid.  Either way, a read that cannot be
+        proven linearizable is *rejected* (``ReadResult.ok`` False) rather
+        than served stale.
+        """
+        if mode not in ("readindex", "lease"):
+            raise ValueError(f"unknown read mode {mode!r}")
+        target = self.nodes[node_id] if node_id is not None else self.leader()
+        if target is None or not target.alive or target.role is not Role.LEADER:
+            self.metrics.reads_rejected += 1
+            return ReadResult(ok=False, leader_id=None if target is None else target.id)
+        if mode == "lease":
+            ok, value = target.lease_read(key, self._local(target.id))
+            if ok:
+                self.metrics.reads_served += 1
+                return ReadResult(ok=True, value=value, leader_id=target.id,
+                                  read_index=target.commit_index)
+            self.metrics.reads_rejected += 1
+            return ReadResult(ok=False, leader_id=target.id,
+                              read_index=target.commit_index)
+        read_id = target.begin_read(self._local(target.id))
+        if read_id is None:
+            self.metrics.reads_rejected += 1
+            return ReadResult(ok=False, leader_id=target.id)
+        read_index = target.read_index_of(read_id)
+        self._send(target.read_heartbeat(read_id))
+        for _ in range(max_ticks):
+            status = target.read_status(read_id)
+            if status == "confirmed" and target.last_applied >= read_index:
+                ok, value = target.read_value(read_id, key)
+                if ok:
+                    self.metrics.reads_served += 1
+                    return ReadResult(ok=True, value=value, leader_id=target.id,
+                                      read_index=read_index)
+                break
+            if status == "lost":
+                break
+            self.step()
+        self.metrics.reads_rejected += 1
+        return ReadResult(ok=False, leader_id=target.id, read_index=read_index)
+
     def is_committed(self, index: int) -> bool:
         return any(n.commit_index >= index for n in self.nodes)
 
     # ------------------------------------------------------------------ run
     def step(self) -> None:
         self.now += 1
+        self.model.advance_clocks()
         # Deliver due messages first, then let timers fire.
-        due: list[Message] = []
+        due: list[tuple[int, Message]] = []
         while self._queue and self._queue[0][0] <= self.now:
-            _, _, msg = heapq.heappop(self._queue)
-            due.append(msg)
-        for msg in due:
-            self.metrics.delivered += 1
-            self._send(self.nodes[msg.dst].receive(msg, self.now))
+            _, seq, msg = heapq.heappop(self._queue)
+            due.append((seq, msg))
+        for seq, msg in due:
+            self.model.note_delivery(msg.src, msg.dst, seq)
+            self._send(self.nodes[msg.dst].receive(msg, self._local(msg.dst)))
         for node in self.nodes:
-            self._send(node.tick(self.now))
+            self._send(node.tick(self._local(node.id)))
+        self._sync_metrics()
         self._observe()
 
     def _observe(self) -> None:
@@ -212,16 +407,21 @@ class Simulator:
         return check_all(self.nodes, self.history)
 
     def converged(self) -> bool:
-        """All alive nodes share the same log prefix up to the max commit."""
-        alive = [n for n in self.nodes if n.alive]
+        """All alive *voter* nodes share the same log prefix up to the max
+        commit index.  (Removed servers are allowed to lag: they are no
+        longer part of the cluster's contract.)"""
+        voters = voter_union(self.current_config())
+        alive = [n for n in self.nodes if n.alive and n.id in voters]
         if not alive:
             return True
         target = max(n.commit_index for n in alive)
-        reference = None
+        reference: Optional[list] = None
         for node in alive:
-            if node.commit_index < target or len(node.log) <= target:
+            if node.commit_index < target:
                 return False
-            prefix = node.log[: target + 1]
+            prefix = [node.entry_at(i) for i in range(target + 1)]
+            if any(entry is None for entry in prefix):
+                return False
             if reference is None:
                 reference = prefix
             elif prefix != reference:
@@ -234,12 +434,17 @@ def chaos_run(
     cluster_size: int = 5,
     duration: int = 1500,
     write_every: int = 40,
+    *,
+    snapshot_threshold: Optional[int] = None,
+    prevote_enabled: bool = True,
+    check_quorum_enabled: bool = True,
 ) -> Simulator:
     """Randomized fault-injection run; invariants checked at the end.
 
-    Periodically crashes/restarts nodes, partitions and heals the network,
-    varies loss, and issues client writes — then heals everything, restarts
-    all nodes, and lets the cluster settle so convergence can be asserted.
+    Periodically crashes/restarts nodes, partitions (symmetrically and
+    one-way) and heals the network, skews clocks, varies loss, and issues
+    client writes — then heals everything, restarts all nodes, and lets
+    the cluster settle so convergence can be asserted.
     """
     sim = Simulator(
         cluster_size=cluster_size,
@@ -247,6 +452,9 @@ def chaos_run(
         network=NetworkConfig(min_delay=1, max_delay=5, drop_probability=0.05,
                               duplicate_probability=0.02),
         record_timeline=False,
+        snapshot_threshold=snapshot_threshold,
+        prevote_enabled=prevote_enabled,
+        check_quorum_enabled=check_quorum_enabled,
     )
     chaos = random.Random(seed * 1_000_003 + 17)
     sim.wait_for_leader()
@@ -257,7 +465,9 @@ def chaos_run(
             write_no += 1
             sim.client_write({"op": "set", "key": f"k{write_no % 8}", "value": write_no})
         if tick % 120 == 119:
-            action = chaos.choice(["crash", "restart", "partition", "heal", "loss"])
+            action = chaos.choice(
+                ["crash", "restart", "partition", "heal", "loss", "skew", "asym"]
+            )
             if action == "crash":
                 sim.crash(chaos.randrange(cluster_size))
             elif action == "restart":
@@ -269,10 +479,21 @@ def chaos_run(
                 sim.partition([ids[:cut], ids[cut:]])
             elif action == "heal":
                 sim.heal()
+            elif action == "skew":
+                sim.set_clock_skew(
+                    chaos.randrange(cluster_size),
+                    chaos.choice([-25, -10, 0, 10, 25]),
+                )
+            elif action == "asym":
+                ids = list(range(cluster_size))
+                chaos.shuffle(ids)
+                cut = chaos.randrange(1, cluster_size)
+                sim.partition_one_way(ids[:cut], ids[cut:])
             else:
                 sim.network.drop_probability = chaos.choice([0.0, 0.05, 0.15, 0.3])
     # Heal everything and settle.
     sim.heal()
+    sim.model.clear_clock_faults()
     sim.network.drop_probability = 0.0
     sim.network.duplicate_probability = 0.0
     for node in sim.nodes:
