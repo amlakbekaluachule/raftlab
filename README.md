@@ -4,14 +4,16 @@
 
 [![Live Demo](https://img.shields.io/badge/▶_Live_Demo-raftlab-34d399?style=for-the-badge)](https://amlakbekaluachule.github.io/raftlab/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-330_passing-brightgreen?style=for-the-badge)](#testing)
+[![Tests](https://img.shields.io/badge/tests-363_passing-brightgreen?style=for-the-badge)](#testing)
 [![Dependencies](https://img.shields.io/badge/runtime_deps-none-blue?style=for-the-badge)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](#license)
 
 **A from-scratch implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf)
 — including joint-consensus membership changes, snapshotting, PreVote,
-CheckQuorum and linearizable reads — attacked by a seeded fault-injection
-simulator, with a mechanical invariant checker watching every run.**
+CheckQuorum, linearizable reads, client sessions with exactly-once
+semantics, and learner nodes — attacked by a seeded fault-injection
+simulator, with a mechanical invariant checker watching the servers and
+a Jepsen-style linearizability checker watching the clients.**
 
 [▶ Live demo](https://amlakbekaluachule.github.io/raftlab/) · [Quick start](#quick-start) ·
 [Scenarios](#scenarios) · [Advanced features](#advanced-features) · [Results](RESULTS.md) · [Limits](#limits)
@@ -140,6 +142,31 @@ Beyond the Raft paper's core protocol:
   state) and **lease reads** (served locally while the leader's quorum
   lease is valid). Tests show an isolated leader's reads are rejected once
   the majority commits newer values.
+- **Client sessions — exactly-once semantics** (§8). A client tags each
+  request with a `(client_id, seq)` pair and retries the same pair until
+  it learns the result. A retry that lands as a second log entry returns
+  the *recorded* result instead of re-executing, identically on every
+  replica; the session table is folded into snapshots, so dedup survives
+  compaction, snapshot installs and restarts. The test workload is a
+  deliberately non-idempotent list append: any double execution shows
+  up as a duplicated element, and none occurs — including across leader
+  changes and over a duplicating, lossy network.
+- **Learner nodes** (non-voting members). A new server joins as a
+  learner: it receives replication and applies committed entries but
+  never votes, never campaigns, and never counts toward a quorum.
+  Learner add/remove is a plain config entry (learners hold no vote, so
+  there is no quorum to protect); promotion to voter goes through the
+  full joint-consensus path once the learner has caught up — including
+  catch-up by snapshot for a server that joins late.
+- **A Jepsen-style linearizability checker** (`raftlab/checker.py`).
+  Where the invariant checker watches the servers, this one watches
+  recorded *client* histories: it decides whether any sequential order
+  respecting real-time order explains what clients observed (per-key,
+  with failed/crashed operations decided both ways). It clears the
+  control run of a partition scenario and convicts the
+  premature-commit mutant on the same script: the mutant's ghost write
+  completes, a later write truly commits, and a later read still
+  observes the ghost — a history no correct implementation can produce.
 - **A real network model**: per-link message reordering and duplication,
   *asymmetric* (one-way) partitions, per-link blocking, and per-node clock
   skew/drift — each node reads its own clock, so a fast clock campaigns
@@ -211,13 +238,13 @@ Actual runs on this code (Python 3.12); full table in
   (161 messages dropped, 36 duplicated along the way).
 - **Partition**: minority leader's write stayed uncommitted for the whole
   partition and was overwritten after heal; zero committed data lost.
-- **Test suite**: 330 tests, ~29s.
+- **Test suite**: 363 tests, ~30s.
 
 ## Testing
 
 ```bash
 pip install pytest        # or: pip install -r requirements-dev.txt
-pytest -q                 # 330 passed
+pytest -q                 # 363 passed
 ```
 
 Coverage includes elections at cluster sizes 1/3/5/7, deterministic
@@ -229,8 +256,13 @@ leader removal, mid-reconfiguration leader crash, joint-phase stalls),
 snapshot compaction and chunked InstallSnapshot catch-up, PreVote and
 CheckQuorum behavior, ReadIndex/lease reads including stale-read
 rejection, the network model (reordering, duplication, asymmetric
-partitions, clock skew), the mutant demos, the report generator, and
-every CLI scenario end-to-end.
+partitions, clock skew), the mutant demos, the report generator,
+client sessions (exactly-once under duplicate retries, leader changes,
+snapshot installs and blind retries over a duplicating network),
+learner nodes (quorum exclusion, snapshot catch-up, promotion, a
+promoted node winning an election), the linearizability checker
+(unit semantics plus its conviction of the premature-commit mutant),
+combined sessions + learner chaos, and every CLI scenario end-to-end.
 
 ## Limits
 
