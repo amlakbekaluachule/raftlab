@@ -4,16 +4,17 @@
 
 [![Live Demo](https://img.shields.io/badge/▶_Live_Demo-raftlab-34d399?style=for-the-badge)](https://amlakbekaluachule.github.io/raftlab/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-74_passing-brightgreen?style=for-the-badge)](#testing)
+[![Tests](https://img.shields.io/badge/tests-330_passing-brightgreen?style=for-the-badge)](#testing)
 [![Dependencies](https://img.shields.io/badge/runtime_deps-none-blue?style=for-the-badge)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](#license)
 
-**A from-scratch implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf),
-a seeded fault-injection simulator that tries to break it, and an invariant
-checker that proves it didn't.**
+**A from-scratch implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf)
+— including joint-consensus membership changes, snapshotting, PreVote,
+CheckQuorum and linearizable reads — attacked by a seeded fault-injection
+simulator, with a mechanical invariant checker watching every run.**
 
 [▶ Live demo](https://amlakbekaluachule.github.io/raftlab/) · [Quick start](#quick-start) ·
-[Scenarios](#scenarios) · [How it works](#how-it-works) · [Results](#measured-results) · [Limits](#limits)
+[Scenarios](#scenarios) · [Advanced features](#advanced-features) · [Results](RESULTS.md) · [Limits](#limits)
 
 </div>
 
@@ -23,27 +24,36 @@ checker that proves it didn't.**
 
 Distributed consensus is where "it works on my machine" goes to die: leaders
 crash mid-write, networks partition into split-brain, packets drop, duplicate
-and reorder. RaftLab implements Raft faithfully — leader election with the
-election restriction, log replication with fast backtracking, the
-current-term commit rule, persistent vs. volatile state across restarts — and
-then attacks it with a deterministic chaos simulator. Every run replays
-bit-for-bit from its seed, and the four safety properties from Figure 3 of
-the Raft paper are checked mechanically:
+and reorder, and clocks disagree about what time it is. RaftLab implements
+Raft faithfully — leader election with the election restriction, log
+replication with fast backtracking, the current-term commit rule, persistent
+vs. volatile state across restarts — plus the major extensions from
+Ongaro's dissertation, and then attacks the result with a deterministic
+chaos simulator. Every run replays bit-for-bit from its seed, and the five
+safety properties from Figure 3 of the Raft paper are checked mechanically:
 
 | Invariant | Meaning |
 |---|---|
 | **Election Safety** | at most one leader per term |
+| **Leader Append-Only** | a leader never overwrites or deletes entries in its own log |
 | **Log Matching** | same index + term ⇒ identical log prefixes |
 | **State Machine Safety** | no two nodes ever apply different commands at an index |
 | **Leader Completeness** | a committed entry is in every future leader's log |
 
+Passing tests are *evidence*, not proof — so the suite also includes
+deliberately broken **mutant** implementations (see
+[Mutation demos](#mutation-demos-the-checker-has-teeth)) demonstrating that
+the checker actually catches violations when a safety rule is removed.
+
 ## ▶ Live demo
 
-**https://amlakbekaluachule.github.io/raftlab/** — the same Raft logic ported
-to JavaScript: a live cluster ring with animated RPCs, click-to-crash nodes,
-one-click partition (watch the minority leader fail to commit), client
-writes, per-node log bars colored by term, and invariant lights evaluated
-every frame. Clearly a simulation; the Python core is the reference.
+**https://amlakbekaluachule.github.io/raftlab/** — the core Raft protocol
+ported to JavaScript: a live cluster ring with animated RPCs,
+click-to-crash nodes, one-click partition (watch the minority leader fail
+to commit), client writes, per-node log bars colored by term, and invariant
+lights evaluated every frame. Clearly a simulation; the Python core —
+including the advanced features below, which the demo does not port — is
+the reference.
 
 ## Quick start
 
@@ -57,9 +67,13 @@ python -m raftlab.cli election        # elect a leader, replicate writes
 python -m raftlab.cli partition       # split-brain: minority cannot commit
 python -m raftlab.cli crash-leader    # successor election + restart catch-up
 python -m raftlab.cli packet-loss     # 35% loss, duplication, reordering
+python -m raftlab.cli reconfigure     # joint consensus: grow 3 -> 5, shrink back
+python -m raftlab.cli snapshot        # compaction + chunked InstallSnapshot
+python -m raftlab.cli reads           # ReadIndex vs an isolated stale leader
 python -m raftlab.cli chaos           # randomized crashes/partitions/loss
 
-python -m raftlab.cli chaos --nodes 7 --seed 42   # deterministic replay
+python -m raftlab.cli chaos --nodes 7 --seed 42     # deterministic replay
+python -m raftlab.cli report --seeds 150 --out RESULTS.md   # full sweep + mutants
 ```
 
 Use it as a library:
@@ -79,28 +93,90 @@ assert sim.converged() and all(sim.check_invariants().values())
 
 ## Scenarios
 
-| Scenario | What it proves |
+| Scenario | What it shows |
 |---|---|
 | `election` | randomized timeouts elect exactly one leader; writes replicate to all nodes |
 | `partition` | minority leader appends but **never commits**; majority progresses; heal overwrites the uncommitted suffix |
 | `crash-leader` | successor elected after a crash; restarted node catches up from persistent state |
 | `packet-loss` | 35% drop + 10% duplicate + variable delay still commits every write |
-| `chaos` | 1,500 ticks of random crashes/restarts/partitions/loss, then heal + convergence |
+| `reconfigure` | joint consensus grows a 3-node cluster to 5, then shrinks it to 2 — writes commit throughout, removed servers go quiet |
+| `snapshot` | logs compact past a threshold; a wiped follower catches up through chunked InstallSnapshot |
+| `reads` | a partitioned leader's linearizable reads are rejected once it loses quorum; the new leader serves the fresh value |
+| `chaos` | 1,500 ticks of random crashes/restarts/partitions/loss/delays, then heal + convergence |
+| `report` | runs the full chaos sweep plus the mutant demos and writes a Markdown results table ([RESULTS.md](RESULTS.md)) |
 
 Each prints an event timeline, message metrics, final per-node state and the
 invariant verdict.
+
+## Advanced features
+
+Beyond the Raft paper's core protocol:
+
+- **Joint-consensus membership changes** (§4.2 of the dissertation).
+  Configuration changes are replicated as log entries: first a joint
+  `C_old,new` entry that requires a majority of *both* configurations for
+  every decision, then the final `C_new` entry. Clusters can grow, shrink,
+  replace members, and remove the sitting leader (which steps down once
+  the change commits). Tests cover a leader crash mid-reconfiguration,
+  the joint-phase stall when only one side has a majority, and removed
+  servers never campaigning again.
+- **Log compaction & snapshotting** (§5.1, §7). Applied prefixes are
+  compacted into snapshots of the state machine, history and configuration;
+  the log uses absolute indexes throughout. Lagging followers that fall
+  behind the leader's snapshot are caught up with **chunked
+  InstallSnapshot** transfers that tolerate retransmission, reordering and
+  the leader compacting again mid-transfer (transfers resync or restart
+  cleanly instead of deadlocking — a bug the chaos suite actually found).
+  Restarted nodes restore their state machine from the snapshot.
+- **PreVote** (§4.2.3). A server that has heard from a live leader recently
+  denies pre-votes, and a candidate whose log is stale is refused — so a
+  disrupted server rejoining the cluster cannot inflate terms and depose a
+  healthy leader.
+- **CheckQuorum** (§4.2.3). A leader that stops hearing from a quorum of
+  followers steps down on its own, instead of lingering as a stale leader
+  in a minority partition.
+- **Linearizable reads** (§6.4): **ReadIndex** (the leader confirms it is
+  still leader with a quorum heartbeat round, then serves from its applied
+  state) and **lease reads** (served locally while the leader's quorum
+  lease is valid). Tests show an isolated leader's reads are rejected once
+  the majority commits newer values.
+- **A real network model**: per-link message reordering and duplication,
+  *asymmetric* (one-way) partitions, per-link blocking, and per-node clock
+  skew/drift — each node reads its own clock, so a fast clock campaigns
+  early and a slow clock may never time out.
+
+## Mutation demos: the checker has teeth
+
+Three deliberately broken node variants ship in `raftlab/mutants.py`:
+
+| Mutant | Broken rule | Caught by |
+|---|---|---|
+| `NoElectionRestrictionNode` | election restriction (§5.4.1) | Leader Completeness |
+| `PrematureCommitNode` | quorum commit rule (§5.3) | State Machine Safety |
+| `ForgetfulVoterNode` | one vote per term (§5.2) | Election Safety |
+
+For each mutant, a scripted scenario drives the cluster into the failure
+the rule exists to prevent, and the same scenario is run against the
+unmodified protocol as a control. The mutants are caught; the controls
+pass. See [RESULTS.md](RESULTS.md).
 
 ## How it works
 
 ```
 raftlab/
 ├── raft.py        # transport-free Raft node: RPCs in, RPCs out
-├── simulator.py   # discrete-event clock, faulty network, partitions,
-│                  # crash/restart, chaos driver
+├── raft_types.py  # log commands (set/delete/noop, config entries)
+├── config.py      # configurations: single + joint quorum arithmetic
+├── snapshot.py    # snapshot values, chunking, receiver reassembly
+├── network.py     # network model: drop/dup/delay/reorder, one-way
+│                  # partitions, per-node clocks with skew/drift
+├── simulator.py   # discrete-event clock, chaos driver, reconfig API
 ├── invariants.py  # Figure-3 safety properties over nodes + run history
-└── cli.py         # scenario runner
-docs/              # live demo (JS port of the same rules)
-tests/             # 74 pytest tests
+├── mutants.py     # deliberately broken nodes (checker teeth demos)
+├── report.py      # chaos sweep + mutant results generator
+└── cli.py         # scenario runner + report command
+docs/              # live demo (JS port of the core protocol)
+tests/             # 330 pytest tests
 ```
 
 Key design decisions:
@@ -121,45 +197,62 @@ Key design decisions:
 
 ## Measured results
 
-Actual runs on this code (Python 3.12):
+Actual runs on this code (Python 3.12); full table in
+[RESULTS.md](RESULTS.md):
 
-- **Chaos, 50 seeds** (5 nodes, 1,500 ticks of crashes/partitions/loss each):
-  all 50 converged after heal with all four invariants holding; final commit
-  index 17–42, ~3.9 successful elections per run, ~8.6s total wall time.
-  These 50 seeds run in the default test suite (see Testing).
+- **Chaos, 150 seeds** (5 nodes, 1,500 ticks of crashes/partitions/loss
+  each): all 150 converged after heal with all five invariants holding —
+  **0 violations**; 544 leader elections and 3,584 committed client writes
+  across the sweep, ~17s wall time. These 150 seeds run in the default
+  test suite (see Testing).
+- **Mutation demos**: all 3 mutants caught by the checker; all 3 stock-Raft
+  control runs clean.
 - **Packet loss**: 10/10 writes committed under 35% drop + 10% duplication
   (161 messages dropped, 36 duplicated along the way).
 - **Partition**: minority leader's write stayed uncommitted for the whole
   partition and was overwritten after heal; zero committed data lost.
-- **Test suite**: 74 tests, ~10s.
+- **Test suite**: 330 tests, ~29s.
 
 ## Testing
 
 ```bash
 pip install pytest        # or: pip install -r requirements-dev.txt
-pytest -q                 # 74 passed
+pytest -q                 # 330 passed
 ```
 
-Coverage includes elections at cluster sizes 1/3/5/7, deterministic replay,
-election restriction unit tests, conflicting-suffix overwrite, minority
-cannot commit, no-quorum no-progress, restart persistence, majority-crash
-recovery, packet loss, chaos across 50 seeds (plus 3- and 7-node chaos
-runs), and every CLI scenario end-to-end.
+Coverage includes elections at cluster sizes 1/3/5/7, deterministic
+replay, election restriction unit tests, conflicting-suffix overwrite,
+minority cannot commit, no-quorum no-progress, restart persistence,
+majority-crash recovery, packet loss, chaos across 150 seeds (plus 3- and
+7-node chaos runs), joint-consensus reconfiguration (growth, shrinkage,
+leader removal, mid-reconfiguration leader crash, joint-phase stalls),
+snapshot compaction and chunked InstallSnapshot catch-up, PreVote and
+CheckQuorum behavior, ReadIndex/lease reads including stale-read
+rejection, the network model (reordering, duplication, asymmetric
+partitions, clock skew), the mutant demos, the report generator, and
+every CLI scenario end-to-end.
 
 ## Limits
 
 Honest scope — this is a teaching/research implementation, not production:
 
-- No log compaction/snapshotting and no membership changes (fixed 3/5/7-node
-  clusters); the log grows unboundedly.
-- No real networking, disk persistence, or client session/linearizable-read
-  protocol; persistence is modeled in-memory across simulated restarts.
+- Persistence (term, vote, log, snapshots) is modeled in memory across
+  simulated restarts; there is no real disk fsync or crash-recovery from
+  actual files, and no real networking — transport is the simulator.
 - Single-threaded discrete-event time; no wall-clock or throughput claims.
+- Membership changes are driven one at a time by the simulator API (the
+  standard one-change-at-a-time simplification), and only servers in the
+  current configuration can be leaders.
+- The invariant checker verifies the runs it is shown. Passing runs are
+  evidence the protocol held under those schedules — not a proof that no
+  failing schedule exists.
 
 ## References
 
 - Ongaro & Ousterhout, *In Search of an Understandable Consensus Algorithm*,
   USENIX ATC 2014 — [raft.github.io](https://raft.github.io/)
+- Ongaro, *Consensus: Bridging Theory and Practice* (PhD dissertation,
+  Stanford 2014) — joint consensus, PreVote/CheckQuorum, ReadIndex
 - MIT 6.824 distributed systems labs (design inspiration for the simulator)
 
 ## License
