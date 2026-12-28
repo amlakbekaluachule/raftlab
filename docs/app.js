@@ -282,7 +282,7 @@ const AuthStore = (() => {
     const err = validate(name, email, password, true); if (err) return { error: err };
     const users = load(storage);
     if (users.some(u => u.email === norm(email))) return { error: "An account with this email already exists. Sign in instead." };
-    const user = { name: String(name).trim(), email: norm(email), pass: hash(password), color: "#0066cc",
+    const user = { name: String(name).trim(), email: norm(email), pass: hash(password), color: "#1d4ed8",
       prefs: { speed: 1, size: 5, autowrite: false, paused: false }, createdAt: Date.now() };
     users.push(user); save(storage, users);
     return { user: publicUser(user) };
@@ -351,17 +351,17 @@ if (typeof document !== "undefined") {
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let sim = new RaftSim(5, 7);
   let playing = !reduced, speed = 1, partitioned = false, autoWrite = false, writeNo = 0;
-  const TERM_COLORS = ["#0066cc","#5e5ce6","#248a3d","#e08600","#bf5af2","#64d2ff","#ff9f0a","#30d158"];
+  const TERM_COLORS = ["#1d4ed8","#4f46e5","#15803d","#d97706","#bf5af2","#64d2ff","#ff9f0a","#30d158"];
 
   function nodePos(i, n) {
     const angle = (i / n) * Math.PI * 2 - Math.PI / 2;
     return [260 + 178 * Math.cos(angle), 228 + 168 * Math.sin(angle)];
   }
   function roleColor(node) {
-    if (!node.alive) return ["#f5f5f7", "#c7c7cc", "#6e6e73"];
-    if (node.role === "leader") return ["#e7f6ec", "#248a3d", "#1d1d1f"];
-    if (node.role === "candidate") return ["#fff4e5", "#e08600", "#1d1d1f"];
-    return ["#eef5ff", "#0066cc", "#1d1d1f"];
+    if (!node.alive) return ["#f1f5f9", "#cbd5e1", "#6e6e73"];
+    if (node.role === "leader") return ["#e7f6ec", "#15803d", "#1d1d1f"];
+    if (node.role === "candidate") return ["#fff4e5", "#d97706", "#1d1d1f"];
+    return ["#eff6ff", "#1d4ed8", "#1d1d1f"];
   }
 
   function render() {
@@ -383,17 +383,17 @@ if (typeof document !== "undefined") {
     // topology
     const n = sim.size;
     let html = "";
-    if (partitioned) html += `<line x1="260" y1="14" x2="260" y2="446" stroke="#d70015" stroke-width="1.5" stroke-dasharray="6 6" opacity="0.55"/><text x="128" y="30" fill="#d70015" font-size="12" font-weight="600" text-anchor="middle">Minority</text><text x="392" y="30" fill="#248a3d" font-size="12" font-weight="600" text-anchor="middle">Majority</text>`;
+    if (partitioned) html += `<line x1="260" y1="14" x2="260" y2="446" stroke="#d70015" stroke-width="1.5" stroke-dasharray="6 6" opacity="0.55"/><text x="128" y="30" fill="#d70015" font-size="12" font-weight="600" text-anchor="middle">Minority</text><text x="392" y="30" fill="#15803d" font-size="12" font-weight="600" text-anchor="middle">Majority</text>`;
     for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
       const [x1, y1] = nodePos(a, n), [x2, y2] = nodePos(b, n);
       const cut = sim.blocked.has(a + ">" + b);
-      html += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${cut ? "#f0b3ba" : "#e8e8ed"}" stroke-width="1.5" ${cut ? 'stroke-dasharray="3 5"' : ""}/>`;
+      html += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${cut ? "#f0b3ba" : "#e2e8f0"}" stroke-width="1.5" ${cut ? 'stroke-dasharray="3 5"' : ""}/>`;
     }
     if (!reduced) for (const q of sim.queue) {
       const [x1, y1] = nodePos(q.msg.src, n), [x2, y2] = nodePos(q.msg.dst, n);
       const span = Math.max(1, q.deliverAt - q.bornAt);
       const t = Math.min(1, (sim.now - q.bornAt + 0.5) / span);
-      const color = q.msg.kind.startsWith("ae") ? "#248a3d" : q.msg.kind === "rv" ? "#e08600" : "#86868b";
+      const color = q.msg.kind.startsWith("ae") ? "#15803d" : q.msg.kind === "rv" ? "#d97706" : "#86868b";
       html += `<circle cx="${(x1 + (x2 - x1) * t).toFixed(1)}" cy="${(y1 + (y2 - y1) * t).toFixed(1)}" r="3.5" fill="${color}"><title>${esc(q.msg.kind)} ${q.msg.src} to ${q.msg.dst}</title></circle>`;
     }
     for (const node of sim.nodes) {
@@ -567,7 +567,7 @@ if (typeof document !== "undefined") {
 if (typeof document !== "undefined") {
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const COLORS = ["#0066cc", "#248a3d", "#5e5ce6", "#b25000", "#d70015", "#1d1d1f"];
+  const COLORS = ["#1d4ed8", "#15803d", "#4f46e5", "#b25000", "#d70015", "#1d1d1f"];
   let mode = "signin", resetCode = null, pendingColor = null;
 
   function toast(msg) {
