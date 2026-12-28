@@ -1,6 +1,7 @@
 """Scenario CLI:  python -m raftlab.cli <scenario> [--nodes N] [--seed S]
 
-Scenarios: election, partition, crash-leader, packet-loss, chaos.
+Scenarios: election, partition, crash-leader, packet-loss, chaos,
+reconfigure, snapshot, reads, report.
 Prints the event timeline, metrics, final cluster state and the invariant
 verdict.  Every run is deterministic for a given seed.
 """
@@ -10,8 +11,9 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .network import NetworkConfig
 from .raft import set_command
-from .simulator import NetworkConfig, Simulator, chaos_run
+from .simulator import Simulator, chaos_run
 
 
 def _report(sim: Simulator, title: str) -> int:
@@ -127,21 +129,125 @@ def scenario_chaos(nodes: int, seed: int) -> int:
     return _report(sim, "randomized chaos (crashes, partitions, loss)")
 
 
+def scenario_reconfigure(nodes: int, seed: int) -> int:
+    sim = Simulator(cluster_size=nodes, seed=seed)
+    leader = sim.wait_for_leader()
+    assert leader is not None
+    for i in range(3):
+        result = sim.client_write(set_command(f"k{i}", i))
+        assert result and sim.wait_committed(result[1])
+    # Grow the cluster by two brand-new servers via joint consensus.
+    new_a = sim.add_server()
+    new_b = sim.add_server()
+    target = set(range(nodes)) | {new_a, new_b}
+    assert sim.reconfigure(target)
+    result = sim.client_write(set_command("after-grow", True))
+    assert result and sim.wait_committed(result[1])
+    sim.run(100)
+    print(f"grew cluster {nodes} -> {len(target)} voters via joint consensus; "
+          f"new servers hold {len(sim.nodes[new_a].log)} log entries")
+    # Shrink back down, removing the original leader as well.
+    current_leader = sim.leader()
+    assert current_leader is not None
+    survivors = sorted(target - {current_leader.id})[:nodes]
+    assert sim.reconfigure(set(survivors))
+    # The removed leader stepped down on commit; the survivors elect a
+    # replacement before the next write can be accepted.
+    assert sim.wait_for_leader() is not None
+    result = sim.client_write(set_command("after-shrink", True))
+    assert result and sim.wait_committed(result[1])
+    sim.run(100)
+    print(f"shrank to {sorted(survivors)}; removed leader "
+          f"{current_leader.id} role is now {sim.nodes[current_leader.id].role.value}")
+    return _report(sim, "membership change (joint consensus)")
+
+
+def scenario_snapshot(nodes: int, seed: int) -> int:
+    sim = Simulator(cluster_size=nodes, seed=seed, snapshot_threshold=8,
+                    snapshot_chunk_bytes=128)
+    leader = sim.wait_for_leader()
+    assert leader is not None
+    laggard = next(n for n in sim.nodes if n.id != leader.id)
+    sim.crash(laggard.id)
+    for i in range(30):
+        result = sim.client_write(set_command(f"snap{i}", i))
+        assert result and sim.wait_committed(result[1])
+    sim.restart(laggard.id)
+    sim.run(400)
+    stats = sim.aggregate_node_stats()
+    print(f"snapshots created={stats['snapshots_created']} "
+          f"chunks sent={stats['snapshot_chunks_sent']} "
+          f"installs={stats['snapshot_installs']}")
+    print(f"laggard node {laggard.id}: log suffix={len(laggard.log)} entries "
+          f"after snapshot@{laggard.last_included_index}, kv keys={len(laggard.kv)}")
+    assert laggard.kv == sim.leader().kv
+    return _report(sim, "log compaction + InstallSnapshot catch-up")
+
+
+def scenario_reads(nodes: int, seed: int) -> int:
+    sim = Simulator(cluster_size=nodes, seed=seed)
+    leader = sim.wait_for_leader()
+    assert leader is not None
+    result = sim.client_write(set_command("color", "blue"))
+    assert result and sim.wait_committed(result[1])
+    sim.run(30)
+    read = sim.client_read("color", mode="readindex")
+    print(f"ReadIndex read: ok={read.ok} value={read.value!r}")
+    lease = sim.client_read("color", mode="lease")
+    print(f"lease read:     ok={lease.ok} value={lease.value!r}")
+    # Isolate the leader: its reads must now be rejected, not served stale.
+    others = [n.id for n in sim.nodes if n.id != leader.id]
+    sim.partition([[leader.id], others])
+    sim.run(120)
+    stale = sim.client_read("color", mode="readindex", node_id=leader.id)
+    print(f"isolated leader ReadIndex: ok={stale.ok} (expected False)")
+    stale_lease = sim.client_read("color", mode="lease", node_id=leader.id)
+    print(f"isolated leader lease:     ok={stale_lease.ok} (expected False)")
+    sim.heal()
+    sim.run(100)
+    result = sim.client_write(set_command("color", "green"))
+    assert result and sim.wait_committed(result[1])
+    sim.run(30)
+    fresh = sim.client_read("color", mode="readindex")
+    print(f"post-heal ReadIndex: ok={fresh.ok} value={fresh.value!r}")
+    rc = _report(sim, "linearizable reads (ReadIndex + lease)")
+    return rc or (0 if (read.ok and lease.ok and not stale.ok
+                        and not stale_lease.ok and fresh.value == "green") else 1)
+
+
 SCENARIOS = {
     "election": scenario_election,
     "partition": scenario_partition,
     "crash-leader": scenario_crash_leader,
     "packet-loss": scenario_packet_loss,
     "chaos": scenario_chaos,
+    "reconfigure": scenario_reconfigure,
+    "snapshot": scenario_snapshot,
+    "reads": scenario_reads,
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="raftlab", description=__doc__)
-    parser.add_argument("scenario", choices=sorted(SCENARIOS))
+    parser.add_argument("scenario", choices=sorted(SCENARIOS) + ["report"])
     parser.add_argument("--nodes", type=int, default=5, choices=[1, 3, 5, 7])
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--seeds", type=int, default=150,
+                        help="report command: number of chaos seeds")
+    parser.add_argument("--out", type=str, default=None,
+                        help="report command: write Markdown to this file")
     args = parser.parse_args(argv)
+    if args.scenario == "report":
+        from .report import generate_report
+
+        text = generate_report(seeds=range(args.seeds), cluster_size=args.nodes)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"wrote {args.out} ({args.seeds} seeds)")
+        else:
+            print(text)
+        return 0
     return SCENARIOS[args.scenario](args.nodes, args.seed)
 
 
