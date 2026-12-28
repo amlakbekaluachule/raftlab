@@ -44,6 +44,12 @@ class Snapshot:
     # system would discard these; RaftLab keeps them so the invariant
     # checker can verify properties over compacted history.
     history: dict[int, Any] = field(default_factory=dict)  # index -> LogEntry
+    # Client-session state (dissertation §8) as of the snapshot: the
+    # per-client latest ``{"seq", "result"}`` table and every recorded
+    # per-(client, seq) result, so exactly-once dedup survives compaction
+    # and a retry issued after the snapshot still hits the table.
+    session_table: dict[str, Any] = field(default_factory=dict)
+    session_results: dict[Any, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------ serde
     def to_bytes(self) -> bytes:
@@ -54,6 +60,8 @@ class Snapshot:
             "last_included_term": self.last_included_term,
             "config": self.config,
             "history": self.history,
+            "session_table": self.session_table,
+            "session_results": self.session_results,
         }
         return pickle.dumps(payload, protocol=4)
 
@@ -68,6 +76,10 @@ class Snapshot:
             last_included_term=payload["last_included_term"],
             config=payload["config"],
             history=payload["history"],
+            # Snapshots written before session state was tracked decode
+            # with empty tables (no session entry can predate them).
+            session_table=payload.get("session_table", {}),
+            session_results=payload.get("session_results", {}),
         )
 
     def entry_at(self, index: int) -> Optional[Any]:

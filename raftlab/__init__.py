@@ -16,8 +16,10 @@ from .raft import (
     Message,
     RaftNode,
     Role,
+    append_command,
     delete_command,
     noop_command,
+    session_command,
     set_command,
 )
 from .report import MutantResult, SeedResult, SweepReport, generate_report, run_sweep
@@ -46,6 +48,7 @@ __all__ = [
     "SnapshotReceiver",
     "SweepReport",
     "chaos_run",
+    "append_command",
     "check_all",
     "config_command",
     "delete_command",
@@ -55,5 +58,6 @@ __all__ = [
     "noop_command",
     "parse_config_command",
     "run_sweep",
+    "session_command",
     "set_command",
 ]

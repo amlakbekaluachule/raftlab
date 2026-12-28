@@ -31,7 +31,7 @@ from typing import Any, Callable, Optional
 from .config import Configuration, voter_union
 from .invariants import History, check_all
 from .network import NetworkConfig, NetworkModel
-from .raft import Command, Message, RaftNode, Role
+from .raft import Command, Message, RaftNode, Role, session_command
 
 
 @dataclass
@@ -301,6 +301,36 @@ class Simulator:
         self.log(f"CLIENT {command} -> leader {target.id} at index {index}")
         self._send(target.broadcast())
         return target.id, index
+
+    def client_session_write(
+        self, client_id: str, seq: int, command: Command, node_id: Optional[int] = None
+    ) -> Optional[tuple[int, int]]:
+        """Submit ``command`` under the ``(client_id, seq)`` session envelope.
+
+        Same contract as :meth:`client_write` — acceptance is not
+        commitment.  The client learns the outcome through
+        :meth:`session_result`; retrying the same ``(client_id, seq)``
+        after a timeout or a leader change is safe and is the intended
+        usage (exactly-once, dissertation §8).
+        """
+        return self.client_write(session_command(client_id, seq, command), node_id=node_id)
+
+    def session_result(self, client_id: str, seq: int) -> tuple[bool, Any]:
+        """The recorded result for ``(client_id, seq)`` from any node that
+        has applied it.  Every replica records the same result for the
+        same pair, so the first hit is authoritative."""
+        for node in self.nodes:
+            found, result = node.session_result(client_id, seq)
+            if found:
+                return True, result
+        return False, None
+
+    def wait_session_result(
+        self, client_id: str, seq: int, max_ticks: int = 1000
+    ) -> tuple[bool, Any]:
+        """Run until some node has applied ``(client_id, seq)`` (or give up)."""
+        self.run_until(lambda s: s.session_result(client_id, seq)[0], max_ticks)
+        return self.session_result(client_id, seq)
 
     def client_read(
         self,
