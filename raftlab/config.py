@@ -33,13 +33,22 @@ from .raft_types import Command
 
 @dataclass(frozen=True)
 class Config:
-    """A plain (non-joint) configuration: one set of voters."""
+    """A plain (non-joint) configuration: one set of voters, plus any
+    *learners* — non-voting members that receive replication and apply
+    committed entries but never vote, never campaign, and never count
+    toward a quorum (the dissertation's non-voting members, §4.2.1 in
+    some editions; etcd's "learners").  A learner is how a new server
+    catches up safely before a joint-consensus promotion makes it a
+    voter."""
 
     voters: frozenset[int]
+    learners: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.voters:
             raise ValueError("a configuration needs at least one voter")
+        if self.voters & self.learners:
+            raise ValueError("a server cannot be both voter and learner")
 
     def union(self) -> frozenset[int]:
         return self.voters
@@ -54,10 +63,13 @@ class JointConfig:
 
     old: frozenset[int]
     new: frozenset[int]
+    learners: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.old or not self.new:
             raise ValueError("both sides of a joint configuration need voters")
+        if (self.old | self.new) & self.learners:
+            raise ValueError("a server cannot be both voter and learner")
 
     def union(self) -> frozenset[int]:
         return self.old | self.new
@@ -80,6 +92,21 @@ def joint_config(old: Iterable[int], new: Iterable[int]) -> JointConfig:
 def voter_union(config: Configuration) -> frozenset[int]:
     """Every server that is a voter in at least one side of ``config``."""
     return config.union()
+
+
+def learner_set(config: Configuration) -> frozenset[int]:
+    """The configuration's non-voting learners."""
+    return config.learners
+
+
+def member_union(config: Configuration) -> frozenset[int]:
+    """Every server in the configuration: voters and learners.
+
+    This is the replication set — the leader sends AppendEntries (and
+    snapshots) to all of it — while quorums are computed over
+    :func:`voter_union` only.
+    """
+    return config.union() | config.learners
 
 
 def is_member(config: Configuration, node_id: int) -> bool:
@@ -122,18 +149,32 @@ def quorum_count_ok(config: Configuration, counts: dict[int, int], threshold: in
     return side_ok(config.voters)
 
 
-def config_command(voters: Iterable[int]) -> Command:
-    """Log command installing a plain configuration."""
-    return {"op": "config", "voters": sorted(int(v) for v in voters)}
+def config_command(voters: Iterable[int], learners: Iterable[int] = ()) -> Command:
+    """Log command installing a plain configuration.
+
+    The ``learners`` key is omitted when empty so commands written
+    before learners existed keep their exact shape.
+    """
+    command: Command = {"op": "config", "voters": sorted(int(v) for v in voters)}
+    learner_list = sorted(int(v) for v in learners)
+    if learner_list:
+        command["learners"] = learner_list
+    return command
 
 
-def joint_config_command(old: Iterable[int], new: Iterable[int]) -> Command:
+def joint_config_command(
+    old: Iterable[int], new: Iterable[int], learners: Iterable[int] = ()
+) -> Command:
     """Log command installing a joint configuration ``C_old,new``."""
-    return {
+    command: Command = {
         "op": "config_joint",
         "old": sorted(int(v) for v in old),
         "new": sorted(int(v) for v in new),
     }
+    learner_list = sorted(int(v) for v in learners)
+    if learner_list:
+        command["learners"] = learner_list
+    return command
 
 
 def parse_config_command(command: Command) -> Optional[Configuration]:
@@ -141,20 +182,24 @@ def parse_config_command(command: Command) -> Optional[Configuration]:
 
     Non-configuration commands (``set``/``delete``/``noop``) return None so
     callers can scan a log and keep the last configuration they saw.
+    Commands written before learners existed parse with no learners.
     """
     op = command.get("op")
+    learners = frozenset(int(v) for v in command.get("learners", []))
     if op == "config":
-        return Config(frozenset(int(v) for v in command["voters"]))
+        return Config(frozenset(int(v) for v in command["voters"]), learners)
     if op == "config_joint":
         return JointConfig(
             frozenset(int(v) for v in command["old"]),
             frozenset(int(v) for v in command["new"]),
+            learners,
         )
     return None
 
 
 def describe(config: Configuration) -> str:
     """Human-readable rendering, used in timelines and reports."""
+    suffix = f" + learners {sorted(config.learners)}" if config.learners else ""
     if isinstance(config, JointConfig):
-        return f"C{sorted(config.old)},C{sorted(config.new)} (joint)"
-    return f"C{sorted(config.voters)}"
+        return f"C{sorted(config.old)},C{sorted(config.new)} (joint){suffix}"
+    return f"C{sorted(config.voters)}{suffix}"

@@ -7,6 +7,8 @@ from .config import (
     config_command,
     is_quorum,
     joint_config_command,
+    learner_set,
+    member_union,
     parse_config_command,
 )
 from .invariants import History, InvariantViolation, check_all
@@ -55,6 +57,8 @@ __all__ = [
     "generate_report",
     "is_quorum",
     "joint_config_command",
+    "learner_set",
+    "member_union",
     "noop_command",
     "parse_config_command",
     "run_sweep",

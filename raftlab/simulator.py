@@ -215,6 +215,54 @@ class Simulator:
         self.log(f"ADD SERVER node {new_id} (not yet a voter)")
         return new_id
 
+    def set_learners(self, learners: set[int]) -> Optional[int]:
+        """Replace the learner set via a plain config entry on the leader.
+
+        Returns the entry's log index, or None if there is no leader or
+        a voter reconfiguration is in flight.
+        """
+        leader = self.leader()
+        if leader is None:
+            return None
+        index = leader.propose_learners(set(learners), self._local(leader.id))
+        if index is None:
+            return None
+        self.log(f"LEARNERS -> {sorted(learners)} at index {index} (leader {leader.id})")
+        self._send(leader.broadcast())
+        return index
+
+    def add_learner(self, max_ticks: int = 2000) -> Optional[int]:
+        """Start a new server and enroll it as a learner.
+
+        The learner receives replication and applies committed entries
+        immediately, but holds no vote until :meth:`promote_learner`.
+        Returns the new node's id, or None if enrollment did not commit.
+        """
+        new_id = self.add_server()
+        leader = self.leader()
+        if leader is None:
+            return None
+        from .config import learner_set
+
+        index = self.set_learners(set(learner_set(leader.config)) | {new_id})
+        if index is None:
+            return None
+        if not self.run_until(lambda s: s.is_committed(index), max_ticks):
+            return None
+        return new_id
+
+    def promote_learner(self, learner_id: int, max_ticks: int = 3000) -> bool:
+        """Promote a learner to voter through joint consensus.
+
+        The joint entry moves the learner into the new voter set (and
+        out of the learner set); the final entry retires the old
+        configuration.  Exactly the ordinary reconfiguration path — a
+        promotion *is* a membership change.
+        """
+        config = self.current_config()
+        new_voters = set(voter_union(config)) | {learner_id}
+        return self.reconfigure(new_voters, max_ticks=max_ticks)
+
     def begin_reconfiguration(self, new_voters: set[int]) -> Optional[int]:
         """Phase 1 of joint consensus: the leader appends ``C_old,new``.
 

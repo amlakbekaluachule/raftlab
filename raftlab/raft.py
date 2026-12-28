@@ -49,6 +49,8 @@ from .config import (
     config_command,
     is_quorum,
     joint_config_command,
+    learner_set,
+    member_union,
     parse_config_command,
     quorum_count_ok,
     voter_union,
@@ -334,39 +336,77 @@ class RaftNode:
     def _is_voter(self) -> bool:
         return self.id in voter_union(self.config)
 
-    def propose_joint_config(self, new_voters: set[int], now: int) -> Optional[int]:
+    def _is_learner(self) -> bool:
+        return self.id in learner_set(self.config) and not self._is_voter()
+
+    def propose_joint_config(
+        self, new_voters: set[int], now: int, learners: Optional[set[int]] = None
+    ) -> Optional[int]:
         """Leader only: append the ``C_old,new`` entry starting a
-        membership change.  Returns its log index."""
+        membership change.  Returns its log index.
+
+        ``learners`` defaults to the current learners minus any server
+        being promoted into ``new_voters`` — the standard promotion
+        path, in which a caught-up learner becomes a voter through the
+        joint phase and stops being a learner in the same motion.
+        """
         if not self.alive or self.role is not Role.LEADER:
             return None
         if isinstance(self.config, JointConfig):
             return None  # one reconfiguration at a time (§4.1)
         old = voter_union(self.config)
-        entry = LogEntry(self.current_term, joint_config_command(old, new_voters))
+        if learners is None:
+            learners = set(learner_set(self.config)) - set(new_voters)
+        entry = LogEntry(
+            self.current_term, joint_config_command(old, new_voters, learners)
+        )
         return self._append_local(entry, now)
 
     def propose_final_config(self, new_voters: set[int], now: int) -> Optional[int]:
         """Leader only: append the plain ``C_new`` entry completing a
-        membership change that is already in its joint phase."""
+        membership change that is already in its joint phase.  The
+        joint phase's learners carry over, minus any just promoted."""
         if not self.alive or self.role is not Role.LEADER:
             return None
         if not isinstance(self.config, JointConfig):
             return None
         if set(self.config.new) != set(new_voters):
             return None
-        entry = LogEntry(self.current_term, config_command(new_voters))
+        learners = set(learner_set(self.config)) - set(new_voters)
+        entry = LogEntry(self.current_term, config_command(new_voters, learners))
+        return self._append_local(entry, now)
+
+    def propose_learners(self, learners: set[int], now: int) -> Optional[int]:
+        """Leader only: replace the learner set with ``learners``.
+
+        Learner changes travel as a *plain* config entry, not a joint
+        one: learners hold no vote, so adding or removing one cannot
+        split a quorum, and the two-phase joint protocol — whose whole
+        purpose is quorum intersection — has nothing to protect here.
+        The voter set is carried over unchanged.  Returns the entry's
+        log index, or None if not leader or mid-reconfiguration.
+        """
+        if not self.alive or self.role is not Role.LEADER:
+            return None
+        if isinstance(self.config, JointConfig):
+            return None  # finish the voter change first
+        if set(learners) & voter_union(self.config):
+            return None  # a voter cannot also be a learner
+        entry = LogEntry(
+            self.current_term, config_command(voter_union(self.config), learners)
+        )
         return self._append_local(entry, now)
 
     def _append_local(self, entry: LogEntry, now: int) -> int:
         self.log.append(entry)
         self._refresh_config()
-        # Give brand-new voters a CheckQuorum grace period: their first
+        # Give brand-new members a CheckQuorum grace period: their first
         # ack is expected within one timeout, like at leader election.
-        for voter in voter_union(self.config):
-            if voter != self.id:
-                self.next_index.setdefault(voter, self.last_log_index + 1)
-                self.match_index.setdefault(voter, -1)
-                self._last_ack.setdefault(voter, now)
+        for member in member_union(self.config):
+            if member != self.id:
+                self.next_index.setdefault(member, self.last_log_index + 1)
+                self.match_index.setdefault(member, -1)
+                self._last_ack.setdefault(member, now)
         self._advance_commit_index()
         return self.last_log_index
 
@@ -530,10 +570,10 @@ class RaftNode:
     def _become_leader(self, now: int) -> list[Message]:
         self.role = Role.LEADER
         self.known_leader = self.id
-        voters = voter_union(self.config)
-        self.next_index = {p: self.last_log_index + 1 for p in voters if p != self.id}
-        self.match_index = {p: -1 for p in voters if p != self.id}
-        self._last_ack = {p: now for p in voters}
+        members = member_union(self.config)
+        self.next_index = {p: self.last_log_index + 1 for p in members if p != self.id}
+        self.match_index = {p: -1 for p in members if p != self.id}
+        self._last_ack = {p: now for p in members}
         self._snapshot_send_offset = {}
         self._pending_reads = {}
         self._next_heartbeat = now + self.heartbeat_interval
@@ -567,6 +607,24 @@ class RaftNode:
 
     def _on_request_vote(self, msg: Message, now: int) -> list[Message]:
         granted = False
+        if not self._is_voter():
+            # Learners and removed servers never vote.  Candidates only
+            # solicit the voter union of their own configuration, so
+            # this guard fires only for stale candidates working from
+            # an outdated configuration — exactly the ones whose
+            # elections must not be helped.  (A newer term is still
+            # learned, as in the voter path below.)
+            if msg.term > self.current_term:
+                self._step_down(msg.term, now)
+            return [
+                Message(
+                    kind="request_vote_reply",
+                    src=self.id,
+                    dst=msg.src,
+                    term=self.current_term,
+                    vote_granted=False,
+                )
+            ]
         if msg.term >= self.current_term:
             if msg.term > self.current_term:
                 self._step_down(msg.term, now)
@@ -988,9 +1046,13 @@ class RaftNode:
         )
 
     def _broadcast_append_entries(self, read_id: int = -1) -> list[Message]:
+        # Replication goes to every member — voters and learners alike.
+        # Only voters' replies count toward commit and CheckQuorum, which
+        # the quorum arithmetic enforces; learners' replies simply keep
+        # their match_index honest for catch-up and promotion decisions.
         return [
             self._append_entries_for(peer, read_id=read_id)
-            for peer in voter_union(self.config)
+            for peer in member_union(self.config)
             if peer != self.id
         ]
 
