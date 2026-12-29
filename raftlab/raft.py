@@ -102,7 +102,7 @@ class Message:
 
     kind: str  # request_vote | request_vote_reply | append_entries |
     #            append_entries_reply | prevote | prevote_reply |
-    #            install_snapshot | install_snapshot_reply
+    #            install_snapshot | install_snapshot_reply | timeout_now
     src: int
     dst: int
     term: int
@@ -208,6 +208,14 @@ class RaftNode:
         self._snapshot_payload: bytes = b""
         self._pending_reads: dict[int, _PendingRead] = {}
         self._next_read_id = 0
+        # Leadership transfer (dissertation §3.10): while a transfer we
+        # initiated is pending we refuse new client commands; the target
+        # campaigns immediately on TimeoutNow instead of waiting out its
+        # election timer.
+        self._transfer_target: Optional[int] = None
+        self._transfer_term: int = -1
+        self._transfer_deadline: int = -1
+        self._campaign_now: bool = False
 
         # --- prevote state ---
         self._in_prevote = False
@@ -231,6 +239,9 @@ class RaftNode:
             "checkquorum_stepdowns": 0,
             "elections_started": 0,
             "reads_confirmed": 0,
+            "transfers_sent": 0,
+            "transfers_completed": 0,
+            "transfers_aborted": 0,
         }
         self.reset_election_timer(now=0)
 
@@ -441,6 +452,10 @@ class RaftNode:
         self._in_prevote = False
         self._prevote_votes = set()
         self._snapshot_receiver.reset()
+        self._transfer_target = None
+        self._transfer_term = -1
+        self._transfer_deadline = -1
+        self._campaign_now = False
         self.known_leader = None
         self._last_leader_contact = _NO_LEADER_CONTACT
         self._refresh_config()
@@ -451,6 +466,13 @@ class RaftNode:
         if not self.alive:
             return []
         if self.role is Role.LEADER:
+            if self._transfer_target is not None and now > self._transfer_deadline:
+                # The transferee never took over in time: resume normal
+                # leadership (client commands are accepted again).
+                self._transfer_target = None
+                self._transfer_term = -1
+                self._transfer_deadline = -1
+                self.stats["transfers_aborted"] += 1
             if self.check_quorum_enabled and self._quorum_lost(now):
                 # CheckQuorum: a leader cut off from its quorum must not
                 # keep acting as leader.  Step down and let the reachable
@@ -471,6 +493,11 @@ class RaftNode:
                 # added) never campaigns: it cannot disrupt the cluster.
                 self.reset_election_timer(now)
                 return []
+            if self._campaign_now:
+                # TimeoutNow: campaign for real, immediately — PreVote
+                # would only add a round the old leader already endorsed.
+                self._campaign_now = False
+                return self._start_election(now)
             if self.prevote_enabled:
                 return self._start_prevote(now)
             return self._start_election(now)
@@ -596,6 +623,7 @@ class RaftNode:
             "prevote_reply": self._on_prevote_reply,
             "install_snapshot": self._on_install_snapshot,
             "install_snapshot_reply": self._on_install_snapshot_reply,
+            "timeout_now": self._on_timeout_now,
         }[msg.kind]
         return handler(msg, now)
 
@@ -670,6 +698,18 @@ class RaftNode:
                 )
             ]
 
+        if (
+            self._transfer_target is not None
+            and msg.src == self._transfer_target
+            and msg.term > self._transfer_term
+        ):
+            # The transferee won its election and is leading: the
+            # transfer we initiated is complete.
+            self.stats["transfers_completed"] += 1
+            self._transfer_target = None
+            self._transfer_term = -1
+            self._transfer_deadline = -1
+
         if msg.term < self.current_term:
             return reply(False)
 
@@ -682,7 +722,10 @@ class RaftNode:
             self._in_prevote = False
         self.known_leader = msg.src
         self._last_leader_contact = now
-        self.reset_election_timer(now)
+        if not self._campaign_now:
+            # A server ordered to campaign (TimeoutNow) must not let the
+            # old leader's heartbeats postpone its election.
+            self.reset_election_timer(now)
 
         entries = msg.entries
         prev_index = msg.prev_log_index
@@ -989,10 +1032,69 @@ class RaftNode:
         return [self._snapshot_chunk_for(msg.src)]
 
     # ---------------------------------------------------------------- leader
+    def transfer_leadership(self, target: int, now: int) -> list[Message]:
+        """Hand leadership to ``target`` (dissertation §3.10, TimeoutNow).
+
+        Only a *caught-up voter* may take over: the target must already
+        hold every log entry (``match_index`` at our last index), so the
+        transfer never has to wait for replication and the new leader's
+        log is complete the moment it is elected.  While the transfer is
+        pending this leader refuses new client commands (callers see the
+        usual None and retry against the new leader); if the target has
+        not taken over within one maximum election timeout the transfer
+        aborts and normal leadership resumes.  Returns the TimeoutNow
+        message to deliver, or [] when the transfer cannot start.
+        """
+        if not self.alive or self.role is not Role.LEADER:
+            return []
+        if target == self.id or target not in voter_union(self.config):
+            return []
+        if self._transfer_target is not None:
+            return []
+        if self.match_index.get(target, -1) < self.last_log_index:
+            return []
+        self._transfer_target = target
+        self._transfer_term = self.current_term
+        self._transfer_deadline = now + self.election_timeout_range[1]
+        self.stats["transfers_sent"] += 1
+        return [
+            Message(
+                kind="timeout_now",
+                src=self.id,
+                dst=target,
+                term=self.current_term,
+                last_log_index=self.last_log_index,
+                last_log_term=self.last_log_term,
+            )
+        ]
+
+    def _on_timeout_now(self, msg: Message, now: int) -> list[Message]:
+        """TimeoutNow received: campaign immediately, if we may take over.
+
+        Ignored when stale, when we already lead, when we cannot vote, or
+        when our log does not yet cover the leader's last entry as of the
+        order — a lagging server must never be handed leadership.
+        """
+        if msg.term < self.current_term:
+            return []
+        if self.role is Role.LEADER or not self._is_voter():
+            return []
+        if (self.last_log_term, self.last_log_index) < (
+            msg.last_log_term,
+            msg.last_log_index,
+        ):
+            return []
+        self._campaign_now = True
+        self._in_prevote = False
+        self._election_deadline = now
+        return []
+
     def client_command(self, command: Command, now: int) -> Optional[int]:
         """Append a client command. Returns its log index, or None if not leader."""
         if not self.alive or self.role is not Role.LEADER:
             return None
+        if self._transfer_target is not None:
+            return None  # leadership is being handed over; retry there
         self.log.append(LogEntry(term=self.current_term, command=copy.deepcopy(command)))
         index = self.last_log_index
         self._refresh_config()
