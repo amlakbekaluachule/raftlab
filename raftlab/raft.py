@@ -787,7 +787,25 @@ class RaftNode:
                 return reply(False, conflict_index=conflict_index,
                              conflict_term=actual_term if actual_term is not None else -1)
 
-        # Merge entries: overwrite any conflicting suffix, never committed.
+        # Committed-entry protection, checked for the WHOLE batch before
+        # any mutation: an entry at or below commit_index whose term
+        # differs from ours is a committed entry a (buggy or crafted)
+        # leader is trying to overwrite.  Reject the batch untouched —
+        # the old code checked this with an assert inside the merge
+        # loop, which vanishes under `python -O` and, even when live,
+        # fired only after earlier entries in the batch had already
+        # mutated the log.
+        for offset, entry in enumerate(entries):
+            index = prev_index + 1 + offset
+            if index <= self.last_included_index or index > self.commit_index:
+                continue
+            existing = self.entry_at(index)
+            if existing is not None and existing.term != entry.term:
+                return reply(False, conflict_index=index,
+                             conflict_term=existing.term)
+
+        # Merge entries: overwrite any conflicting suffix, never committed
+        # (the pre-scan above guarantees no committed entry conflicts).
         for offset, entry in enumerate(entries):
             index = prev_index + 1 + offset
             if index <= self.last_included_index:
@@ -795,7 +813,6 @@ class RaftNode:
             pos = index - self.last_included_index - 1
             if pos < len(self.log):
                 if self.log[pos].term != entry.term:
-                    assert index > self.commit_index, "would overwrite committed entry"
                     del self.log[pos:]
                     self.log.append(entry)
             else:
