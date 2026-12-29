@@ -57,6 +57,7 @@ from .config import (
 )
 from .raft_types import (
     Command,
+    LogEntry,
     append_command,
     delete_command,
     noop_command,
@@ -79,15 +80,6 @@ __all__ = [
 ]
 
 _NO_LEADER_CONTACT = -(10**9)
-
-
-@dataclass(frozen=True)
-class LogEntry:
-    term: int
-    command: Command
-
-    def __repr__(self) -> str:  # pragma: no cover - cosmetic
-        return f"Entry(t{self.term},{self.command!r})"
 
 
 class Role(Enum):
@@ -217,6 +209,12 @@ class RaftNode:
         self._snapshot_payload: bytes = b""
         self._pending_reads: dict[int, _PendingRead] = {}
         self._next_read_id = 0
+        # Index of this leader's first entry in its current term (the
+        # no-op appended on election).  Linearizable reads may not be
+        # served until that entry is committed (dissertation §6.4):
+        # before it, the leader cannot know that entries a previous
+        # leader committed have all reached its state machine.
+        self._current_term_entry_index = -1
         # Leadership transfer (dissertation §3.10): while a transfer we
         # initiated is pending we refuse new client commands; the target
         # campaigns immediately on TimeoutNow instead of waiting out its
@@ -323,6 +321,7 @@ class RaftNode:
         self._in_prevote = False
         self._prevote_votes = set()
         self._pending_reads = {}
+        self._current_term_entry_index = -1
         self.reset_election_timer(now)
 
     # ------------------------------------------------------------- configuration
@@ -617,8 +616,24 @@ class RaftNode:
         # No-op entry in the new term: lets the leader commit entries from
         # previous terms indirectly (Raft §5.4.2) and proves leadership.
         self.log.append(LogEntry(term=self.current_term, command=noop_command()))
+        self._current_term_entry_index = self.last_log_index
         self._refresh_config()
+        # A single-voter leader commits its no-op immediately, which
+        # opens the current-term read gate below at once.
+        self._advance_commit_index()
         return self._broadcast_append_entries()
+
+    def _current_term_committed(self) -> bool:
+        """Has this leader committed an entry from its current term?
+
+        Until it has, neither ReadIndex nor lease reads may be served
+        (dissertation §6.4): the leader's commit index could still be
+        behind a committed entry it has not yet learned about.
+        """
+        return (
+            self._current_term_entry_index >= 0
+            and self.commit_index >= self._current_term_entry_index
+        )
 
     # -------------------------------------------------------------- receiving
     def receive(self, msg: Message, now: int) -> list[Message]:
@@ -772,7 +787,25 @@ class RaftNode:
                 return reply(False, conflict_index=conflict_index,
                              conflict_term=actual_term if actual_term is not None else -1)
 
-        # Merge entries: overwrite any conflicting suffix, never committed.
+        # Committed-entry protection, checked for the WHOLE batch before
+        # any mutation: an entry at or below commit_index whose term
+        # differs from ours is a committed entry a (buggy or crafted)
+        # leader is trying to overwrite.  Reject the batch untouched —
+        # the old code checked this with an assert inside the merge
+        # loop, which vanishes under `python -O` and, even when live,
+        # fired only after earlier entries in the batch had already
+        # mutated the log.
+        for offset, entry in enumerate(entries):
+            index = prev_index + 1 + offset
+            if index <= self.last_included_index or index > self.commit_index:
+                continue
+            existing = self.entry_at(index)
+            if existing is not None and existing.term != entry.term:
+                return reply(False, conflict_index=index,
+                             conflict_term=existing.term)
+
+        # Merge entries: overwrite any conflicting suffix, never committed
+        # (the pre-scan above guarantees no committed entry conflicts).
         for offset, entry in enumerate(entries):
             index = prev_index + 1 + offset
             if index <= self.last_included_index:
@@ -780,7 +813,6 @@ class RaftNode:
             pos = index - self.last_included_index - 1
             if pos < len(self.log):
                 if self.log[pos].term != entry.term:
-                    assert index > self.commit_index, "would overwrite committed entry"
                     del self.log[pos:]
                     self.log.append(entry)
             else:
@@ -800,30 +832,40 @@ class RaftNode:
             return []
         if self.role is not Role.LEADER or msg.term != self.current_term:
             return []
-        # Any reply from a voter in our term proves contact (CheckQuorum).
-        self._last_ack[msg.src] = now
-        # ReadIndex: this reply may be a confirmation heartbeat ack.
-        if msg.read_id >= 0 and msg.success:
-            pending = self._pending_reads.get(msg.read_id)
-            if pending is not None and pending.term == self.current_term:
-                pending.acks.add(msg.src)
-                # Confirm the round leader and every read batched onto
-                # its round (they share the acks set, so one quorum
-                # settles them all in the same instant).
-                for other in self._pending_reads.values():
-                    if other is pending or other.round_id == msg.read_id:
-                        if (
-                            not other.confirmed
-                            and other.term == self.current_term
-                            and is_quorum(self.config, other.acks)
-                        ):
-                            other.confirmed = True
-                            self.stats["reads_confirmed"] += 1
+        # Only a *successful* reply from a voter in our term proves the
+        # follower accepted this leader's log (CheckQuorum / lease):
+        # a failure or conflict reply means the follower is behind or
+        # diverging, so counting it could validate a lease — and serve
+        # a lease read — while the follower's committed entries have
+        # not reached this leader's state machine.
         if msg.success:
+            self._last_ack[msg.src] = now
             if msg.match_index > self.match_index.get(msg.src, -1):
                 self.match_index[msg.src] = msg.match_index
                 self.next_index[msg.src] = msg.match_index + 1
-            if self._advance_commit_index():
+            # Advance the commit index *before* confirming reads: this
+            # very reply may be the one that commits the leader's first
+            # current-term entry, opening the §6.4 read gate.
+            advanced = self._advance_commit_index()
+            # ReadIndex: this reply may be a confirmation heartbeat ack.
+            if msg.read_id >= 0:
+                pending = self._pending_reads.get(msg.read_id)
+                if pending is not None and pending.term == self.current_term:
+                    pending.acks.add(msg.src)
+                    # Confirm the round leader and every read batched onto
+                    # its round (they share the acks set, so one quorum
+                    # settles them all in the same instant).
+                    for other in self._pending_reads.values():
+                        if other is pending or other.round_id == msg.read_id:
+                            if (
+                                not other.confirmed
+                                and other.term == self.current_term
+                                and self._current_term_committed()
+                                and is_quorum(self.config, other.acks)
+                            ):
+                                other.confirmed = True
+                                self.stats["reads_confirmed"] += 1
+            if advanced:
                 return self._broadcast_append_entries()
             return []
         # Fast backtracking using the follower's conflict hint (§5.3).
@@ -1254,7 +1296,10 @@ class RaftNode:
                 read_index=self.commit_index,
                 term=self.current_term,
                 acks={self.id},
-                confirmed=True,
+                # §6.4 gate: even a lone leader must have committed a
+                # current-term entry before serving (its no-op commits
+                # inside _become_leader, so this is normally True).
+                confirmed=self._current_term_committed(),
             )
             return read_id
         # Batching: if a confirmation round is already in flight in
@@ -1326,6 +1371,8 @@ class RaftNode:
     def lease_read(self, key: str, now: int) -> tuple[bool, Any]:
         """Serve a read under the leader lease, if the lease is valid and
         the state machine is caught up with the commit index."""
+        if not self._current_term_committed():
+            return False, None  # §6.4 gate: no current-term commit yet
         if not self.lease_valid(now):
             return False, None
         if self.last_applied < self.commit_index:

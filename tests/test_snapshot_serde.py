@@ -52,18 +52,13 @@ def test_snapshot_round_trip_with_empty_history_and_state():
 
 
 def test_snapshot_rejects_unknown_format_version():
-    import pickle
+    import json
 
-    payload = {
-        "version": 999,
-        "state": {},
-        "last_included_index": 0,
-        "last_included_term": 0,
-        "config": Config(frozenset({0})),
-        "history": {},
-    }
+    snap = make_snapshot()
+    payload = json.loads(snap.to_bytes())
+    payload["version"] = 999
     with pytest.raises(ValueError, match="unsupported snapshot format"):
-        Snapshot.from_bytes(pickle.dumps(payload))
+        Snapshot.from_bytes(json.dumps(payload).encode("utf-8"))
 
 
 def test_deserialized_snapshot_is_independent_of_the_original():
