@@ -132,12 +132,21 @@ class Message:
 
 @dataclass
 class _PendingRead:
-    """A ReadIndex read waiting for its confirmation heartbeat round."""
+    """A ReadIndex read waiting for its confirmation heartbeat round.
+
+    ``round_id`` is the id of the read whose heartbeat round confirms
+    this one, when it is batched onto an in-flight round; -1 means this
+    read leads its own round.  Batched reads share the round leader's
+    ``acks`` set object, so one quorum of heartbeat replies confirms
+    every read in the round at once — each still serves at its own
+    ``read_index``.
+    """
 
     read_index: int
     term: int
     acks: set[int]
     confirmed: bool = False
+    round_id: int = -1
 
 
 class RaftNode:
@@ -242,6 +251,7 @@ class RaftNode:
             "transfers_sent": 0,
             "transfers_completed": 0,
             "transfers_aborted": 0,
+            "reads_batched": 0,
         }
         self.reset_election_timer(now=0)
 
@@ -797,9 +807,18 @@ class RaftNode:
             pending = self._pending_reads.get(msg.read_id)
             if pending is not None and pending.term == self.current_term:
                 pending.acks.add(msg.src)
-                if not pending.confirmed and is_quorum(self.config, pending.acks):
-                    pending.confirmed = True
-                    self.stats["reads_confirmed"] += 1
+                # Confirm the round leader and every read batched onto
+                # its round (they share the acks set, so one quorum
+                # settles them all in the same instant).
+                for other in self._pending_reads.values():
+                    if other is pending or other.round_id == msg.read_id:
+                        if (
+                            not other.confirmed
+                            and other.term == self.current_term
+                            and is_quorum(self.config, other.acks)
+                        ):
+                            other.confirmed = True
+                            self.stats["reads_confirmed"] += 1
         if msg.success:
             if msg.match_index > self.match_index.get(msg.src, -1):
                 self.match_index[msg.src] = msg.match_index
@@ -1230,18 +1249,51 @@ class RaftNode:
             return None
         self._next_read_id += 1
         read_id = self._next_read_id
+        if is_quorum(self.config, {self.id}):  # single-voter cluster
+            self._pending_reads[read_id] = _PendingRead(
+                read_index=self.commit_index,
+                term=self.current_term,
+                acks={self.id},
+                confirmed=True,
+            )
+            return read_id
+        # Batching: if a confirmation round is already in flight in
+        # this term, ride on it instead of broadcasting a second
+        # heartbeat round.  The round proves leadership in this term
+        # *after* every batched read began, which is all ReadIndex
+        # requires; each read still serves at its own read index.
+        for other_id, other in self._pending_reads.items():
+            if (
+                not other.confirmed
+                and other.term == self.current_term
+                and other.round_id in (-1, other_id)
+            ):
+                self._pending_reads[read_id] = _PendingRead(
+                    read_index=self.commit_index,
+                    term=self.current_term,
+                    acks=other.acks,  # shared with the round leader
+                    round_id=other_id,
+                )
+                self.stats["reads_batched"] += 1
+                return read_id
         self._pending_reads[read_id] = _PendingRead(
             read_index=self.commit_index,
             term=self.current_term,
             acks={self.id},
         )
-        if is_quorum(self.config, {self.id}):  # single-voter cluster
-            self._pending_reads[read_id].confirmed = True
         return read_id
 
     def read_heartbeat(self, read_id: int) -> list[Message]:
-        """The confirmation heartbeat round for a pending ReadIndex read."""
+        """The confirmation heartbeat round for a pending ReadIndex read.
+
+        A batched read has no round of its own: the round leader's
+        heartbeat (already broadcast, or broadcast by its own
+        ``read_heartbeat`` call) carries it, so this returns [].
+        """
         if self.role is not Role.LEADER or read_id not in self._pending_reads:
+            return []
+        pending = self._pending_reads[read_id]
+        if pending.round_id not in (-1, read_id):
             return []
         return self._broadcast_append_entries(read_id=read_id)
 
