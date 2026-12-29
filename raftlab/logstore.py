@@ -8,10 +8,12 @@ and be replayed on restart.
 Design:
 
 * **Framing** — each record is ``length | payload | crc32`` where the
-  payload is the entry pickled with the same protocol the snapshot
-  module uses.  Pickle is safe here for the same reason it is safe
-  there: these files are written and read by the same local process on
-  a trusted disk, never accepted from the network.
+  payload carries a format marker plus the entry encoded with the
+  deterministic tagged-JSON codec (:mod:`raftlab.raft_types`) that the
+  snapshot module uses.  Pickle is used nowhere: snapshot bytes cross
+  the network, so their codec must be safe on untrusted input, and the
+  on-disk store shares that codec rather than keeping a second,
+  unsafe one alive for local files.
 * **Segments** — records append to the current segment; once it would
   exceed ``max_segment_bytes`` a new segment file starts.  Segment
   files are named by the absolute index of their first entry, so the
@@ -35,23 +37,37 @@ linear in the number of *stored* entries, which compaction bounds.
 from __future__ import annotations
 
 import os
-import pickle
 import struct
 import zlib
 from pathlib import Path
 from typing import Optional
 
-from .raft import LogEntry
+from .raft_types import LogEntry, dumps_value, loads_value
 
 _HEADER = struct.Struct(">I")
 _CRC = struct.Struct(">I")
-_PICKLE_PROTOCOL = 4
+# Format marker at the start of every record payload: records without
+# it (e.g. the pre-v2 pickle framing) are rejected, never unpickled.
+_FORMAT_MARKER = b"RLJ1:"
+
+
+def _encode_payload(entry: LogEntry) -> bytes:
+    return _FORMAT_MARKER + dumps_value(
+        {"term": entry.term, "command": entry.command}
+    )
+
+
+def _decode_payload(payload: bytes) -> LogEntry:
+    if not payload.startswith(_FORMAT_MARKER):
+        raise ValueError("log record has no RaftLab JSON format marker")
+    record = loads_value(payload[len(_FORMAT_MARKER):])
+    if not isinstance(record, dict):
+        raise ValueError("log record is not an object")
+    return LogEntry(term=int(record["term"]), command=record["command"])
 
 
 def _encode(entry: LogEntry) -> bytes:
-    payload = pickle.dumps(
-        {"term": entry.term, "command": entry.command}, protocol=_PICKLE_PROTOCOL
-    )
+    payload = _encode_payload(entry)
     return _HEADER.pack(len(payload)) + payload + _CRC.pack(zlib.crc32(payload))
 
 
@@ -141,6 +157,10 @@ class SegmentedLogStore:
             (crc,) = _CRC.unpack_from(data, offset + _HEADER.size + length)
             if zlib.crc32(payload) != crc:
                 break
+            try:
+                _decode_payload(payload)
+            except Exception:
+                break  # undecodable record: treat like corruption, end log here
             self._index.append((len(self._segments), offset, end - offset))
             seg.count += 1
             local += 1
@@ -195,8 +215,7 @@ class SegmentedLogStore:
             fh.seek(offset)
             raw = fh.read(length)
         payload = raw[_HEADER.size : _HEADER.size + _HEADER.unpack_from(raw, 0)[0]]
-        record = pickle.loads(payload)
-        return LogEntry(term=record["term"], command=record["command"])
+        return _decode_payload(payload)
 
     def entries_from(self, index: int) -> list[LogEntry]:
         return [self.entry_at(i) for i in range(max(index, self._base_index), self.last_index + 1)]

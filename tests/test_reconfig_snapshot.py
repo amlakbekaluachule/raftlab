@@ -40,7 +40,10 @@ def test_grow_cluster_with_active_snapshotting():
     assert sim.reconfigure({0, 1, 2, new_server})
     for i in range(15):
         write_and_commit(sim, f"post{i}", i)
-    sim.run(300)
+    # Format-v2 (JSON) snapshots are larger than the old pickle ones,
+    # so the 64-byte-chunk transfer to the new server needs more
+    # rounds to land; the budget covers transfer time, not a deadline.
+    sim.run(600)
 
     node = sim.nodes[new_server]
     assert node.kv == sim.leader().kv

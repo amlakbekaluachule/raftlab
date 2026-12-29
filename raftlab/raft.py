@@ -57,6 +57,7 @@ from .config import (
 )
 from .raft_types import (
     Command,
+    LogEntry,
     append_command,
     delete_command,
     noop_command,
@@ -79,15 +80,6 @@ __all__ = [
 ]
 
 _NO_LEADER_CONTACT = -(10**9)
-
-
-@dataclass(frozen=True)
-class LogEntry:
-    term: int
-    command: Command
-
-    def __repr__(self) -> str:  # pragma: no cover - cosmetic
-        return f"Entry(t{self.term},{self.command!r})"
 
 
 class Role(Enum):

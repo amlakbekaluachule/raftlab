@@ -20,16 +20,40 @@ serialization, and the chunking / reassembly helpers.
 from __future__ import annotations
 
 import copy
-import pickle
+import json
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .config import Configuration
-from .raft_types import Command
+from .config import Config, Configuration, JointConfig
+from .raft_types import Command, decode_value, encode_value
 
 # Version tag embedded in every serialized snapshot so a format change is
-# detected loudly instead of silently mis-decoding.
-_FORMAT_VERSION = 1
+# detected loudly instead of silently mis-decoding.  Format v2 is the
+# tagged-JSON codec from raftlab.raft_types; v1 was pickle, which is
+# unsafe on bytes that arrive over the network (InstallSnapshot chunks
+# are reassembled here and passed to from_bytes), so v1 payloads are
+# rejected, never unpickled.
+_FORMAT_VERSION = 2
+
+
+def _encode_config(config: Configuration) -> dict[str, Any]:
+    if isinstance(config, JointConfig):
+        return {"kind": "joint", "old": sorted(config.old),
+                "new": sorted(config.new), "learners": sorted(config.learners)}
+    return {"kind": "plain", "voters": sorted(config.voters),
+            "learners": sorted(config.learners)}
+
+
+def _decode_config(data: Any) -> Configuration:
+    if not isinstance(data, dict):
+        raise ValueError("snapshot config is not an object")
+    learners = frozenset(int(v) for v in data.get("learners", []))
+    if data.get("kind") == "joint":
+        return JointConfig(frozenset(int(v) for v in data["old"]),
+                           frozenset(int(v) for v in data["new"]), learners)
+    if data.get("kind") == "plain":
+        return Config(frozenset(int(v) for v in data["voters"]), learners)
+    raise ValueError(f"unknown snapshot config kind {data.get('kind')!r}")
 
 
 @dataclass
@@ -55,32 +79,48 @@ class Snapshot:
     def to_bytes(self) -> bytes:
         payload = {
             "version": _FORMAT_VERSION,
-            "state": self.state,
+            "state": encode_value(self.state),
             "last_included_index": self.last_included_index,
             "last_included_term": self.last_included_term,
-            "config": self.config,
-            "history": self.history,
-            "session_table": self.session_table,
-            "session_results": self.session_results,
+            "config": _encode_config(self.config),
+            "history": [
+                [int(index), encode_value(entry)]
+                for index, entry in sorted(self.history.items())
+            ],
+            "session_table": encode_value(self.session_table),
+            "session_results": encode_value(self.session_results),
         }
-        return pickle.dumps(payload, protocol=4)
+        return json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "Snapshot":
-        payload = pickle.loads(data)
+        try:
+            payload = json.loads(bytes(data).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"malformed snapshot payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("snapshot payload is not an object")
         if payload.get("version") != _FORMAT_VERSION:
             raise ValueError(f"unsupported snapshot format {payload.get('version')!r}")
-        return cls(
-            state=payload["state"],
-            last_included_index=payload["last_included_index"],
-            last_included_term=payload["last_included_term"],
-            config=payload["config"],
-            history=payload["history"],
-            # Snapshots written before session state was tracked decode
-            # with empty tables (no session entry can predate them).
-            session_table=payload.get("session_table", {}),
-            session_results=payload.get("session_results", {}),
-        )
+        try:
+            return cls(
+                state=decode_value(payload["state"]),
+                last_included_index=int(payload["last_included_index"]),
+                last_included_term=int(payload["last_included_term"]),
+                config=_decode_config(payload["config"]),
+                history={
+                    int(index): decode_value(entry)
+                    for index, entry in payload["history"]
+                },
+                session_table=decode_value(payload.get("session_table", {})),
+                session_results=decode_value(payload.get("session_results", {})),
+            )
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"malformed snapshot payload: {exc}") from exc
 
     def entry_at(self, index: int) -> Optional[Any]:
         """The subsumed log entry at ``index``, or None if not covered."""

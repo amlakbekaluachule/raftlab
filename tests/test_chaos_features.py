@@ -83,7 +83,11 @@ def test_sessions_and_learner_under_chaos(seed: int):
                 sim.heal()
 
     # Promote the learner mid-stream and keep writing: it must keep
-    # converging, now as a voter whose copy counts.
+    # converging, now as a voter whose copy counts.  (Wait for a leader
+    # first: promotion is a reconfiguration and needs one; the chaos
+    # above may legitimately leave the cluster mid-election at this
+    # exact tick, which is a timing artifact, not a promotion failure.)
+    assert sim.wait_for_leader() is not None
     assert sim.promote_learner(learner_id)
     for seq in range(12, 15):
         run_client_seq(seq)
