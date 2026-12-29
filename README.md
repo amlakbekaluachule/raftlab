@@ -4,7 +4,7 @@
 
 [![Live Demo](https://img.shields.io/badge/▶_Live_Demo-raftlab-34d399?style=for-the-badge)](https://amlakbekaluachule.github.io/raftlab/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-363_passing-brightgreen?style=for-the-badge)](#testing)
+[![Tests](https://img.shields.io/badge/tests-381_passing-brightgreen?style=for-the-badge)](#testing)
 [![Dependencies](https://img.shields.io/badge/runtime_deps-none-blue?style=for-the-badge)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](#license)
 
@@ -158,6 +158,23 @@ Beyond the Raft paper's core protocol:
   there is no quorum to protect); promotion to voter goes through the
   full joint-consensus path once the learner has caught up — including
   catch-up by snapshot for a server that joins late.
+- **Leadership transfer** (§3.10, TimeoutNow). A leader hands over to a
+  caught-up voter: the transferee campaigns immediately (the old
+  leader's heartbeats cannot postpone its election), the old leader
+  refuses new client commands while the transfer is pending, and the
+  transfer aborts after one maximum election timeout if the target
+  never takes over. Lagging servers and learners can never be handed
+  leadership.
+- **Segmented on-disk log store** (`raftlab/logstore.py`). The log as
+  a directory of segment files — length/payload/CRC framing, rotation
+  by size, O(1) random access via a rebuilt index, crash recovery that
+  truncates a torn tail at the last good record, and prefix/suffix
+  truncation that stays exact across a reopen.
+- **ReadIndex batching**. Reads that begin while a confirmation round
+  is in flight ride that round (sharing its ack set) instead of each
+  broadcasting its own heartbeat round; each read still serves at its
+  own read index, and a batched read confirms only when the shared
+  round reaches a quorum.
 - **A Jepsen-style linearizability checker** (`raftlab/checker.py`).
   Where the invariant checker watches the servers, this one watches
   recorded *client* histories: it decides whether any sequential order
@@ -203,7 +220,7 @@ raftlab/
 ├── report.py      # chaos sweep + mutant results generator
 └── cli.py         # scenario runner + report command
 docs/              # live demo (JS port of the core protocol)
-tests/             # 330 pytest tests
+tests/             # 381 pytest tests
 ```
 
 Key design decisions:
@@ -238,13 +255,13 @@ Actual runs on this code (Python 3.12); full table in
   (161 messages dropped, 36 duplicated along the way).
 - **Partition**: minority leader's write stayed uncommitted for the whole
   partition and was overwritten after heal; zero committed data lost.
-- **Test suite**: 363 tests, ~30s.
+- **Test suite**: 381 tests, ~30s.
 
 ## Testing
 
 ```bash
 pip install pytest        # or: pip install -r requirements-dev.txt
-pytest -q                 # 363 passed
+pytest -q                 # 381 passed
 ```
 
 Coverage includes elections at cluster sizes 1/3/5/7, deterministic
@@ -262,7 +279,11 @@ snapshot installs and blind retries over a duplicating network),
 learner nodes (quorum exclusion, snapshot catch-up, promotion, a
 promoted node winning an election), the linearizability checker
 (unit semantics plus its conviction of the premature-commit mutant),
-combined sessions + learner chaos, and every CLI scenario end-to-end.
+combined sessions + learner chaos, leadership transfer (end-to-end
+handover, abort, ineligible transferees), the segmented log store
+(rotation, torn-tail recovery, compaction across reopens), ReadIndex
+batching (one round for concurrent reads, no quorum no confirm), and
+every CLI scenario end-to-end.
 
 ## Limits
 
